@@ -1,0 +1,14 @@
+.build/
+.swiftpm/
+*.xcodeproj
+*.xcworkspace
+.DS_Store
+build/
+dist/
+*.p12
+*.pem
+*.key
+*.cer
+*.keychain
+*.keychain-db
+*.log
