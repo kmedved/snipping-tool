@@ -32,6 +32,9 @@ struct SelfTestReport: Codable {
     let pasteboardDPIHeight: Double
     let pasteboardPixelMaxDelta: Int
     let pasteboardEncodeMs: Double
+    let ocrTranscriptMatched: Bool
+    let quickRedactDetectedCount: Int
+    let redactedTextRemovedFromOCR: Bool
     let notes: [String]
 }
 
@@ -76,6 +79,9 @@ final class SelfTestRunner {
                 pasteboardDPIHeight: 0,
                 pasteboardPixelMaxDelta: 255,
                 pasteboardEncodeMs: 0,
+                ocrTranscriptMatched: false,
+                quickRedactDetectedCount: 0,
+                redactedTextRemovedFromOCR: false,
                 notes: ["CGPreflightScreenCaptureAccess() returned false. Grant Screen Recording to Snipping Tool in System Settings and re-run."]
             )
             writeReport(report)
@@ -204,6 +210,58 @@ final class SelfTestRunner {
             let pbDecoded = pbData.flatMap { ImageEncoder.decodeImage($0) }
             let pbDiff = pbDecoded.map { ImageEncoder.compareImages(groundTruth, $0, tolerance: 0) }
 
+            // 6. Synthetic OCR + Quick Redact + Redaction-Leak-Prevention test (purely on generated synthetic image).
+            var ocrMatched = false
+            var quickRedactCount = 0
+            var redactedRemoved = false
+            let ocrService = TextRecognitionService()
+
+            if let whiteCtx = CGContext(
+                data: nil,
+                width: 680,
+                height: 120,
+                bitsPerComponent: 8,
+                bytesPerRow: 680 * 4,
+                space: ImageEncoder.sRGBColorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) {
+                whiteCtx.setFillColor(SRGBColor.white.cgColor)
+                whiteCtx.fill(CGRect(x: 0, y: 0, width: 680, height: 120))
+                if let whiteBg = whiteCtx.makeImage() {
+                    let sampleText = "Hello alice@example.com world"
+                    var synthDoc = SnipDocument(
+                        baseImage: whiteBg,
+                        scaleFactor: 2.0,
+                        captureMode: .rectangle,
+                        annotations: [
+                            .text(
+                                id: UUID(),
+                                origin: CGPoint(x: 24, y: 36),
+                                text: sampleText,
+                                color: .black,
+                                fontSizePx: 36,
+                                hasBackdrop: false
+                            ),
+                        ]
+                    )
+                    if let renderedBefore = synthDoc.renderedImage() {
+                        if let transcript = try? await ocrService.extractTranscript(from: renderedBefore) {
+                            ocrMatched = transcript.localizedCaseInsensitiveContains("alice@example.com")
+                        }
+                        if let rects = try? await ocrService.detectQuickRedactRects(in: renderedBefore) {
+                            quickRedactCount = rects.count
+                            if !rects.isEmpty {
+                                synthDoc.annotations.append(contentsOf: rects.map { Annotation.redact(id: UUID(), rect: $0, color: .black) })
+                                if let renderedAfter = synthDoc.renderedImage() {
+                                    let afterTranscript = (try? await ocrService.extractTranscript(from: renderedAfter)) ?? ""
+                                    redactedRemoved = !afterTranscript.localizedCaseInsensitiveContains("alice@example.com")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let expectedDPI = Double(72.0 * primary.scaleFactor)
             let dpiOK = pbDPI.map { abs($0.dpiWidth - expectedDPI) < 0.5 && abs($0.dpiHeight - expectedDPI) < 0.5 } ?? false
             // macOS Pasteboard automatically synthesizes legacy compatibility aliases (e.g. Apple PNG / TIFF)
@@ -217,10 +275,19 @@ final class SelfTestRunner {
                 changeCountUnchanged &&
                 pngDeclaredPrimary &&
                 dpiOK &&
-                (pbDiff?.maxChannelDelta == 0)
+                (pbDiff?.maxChannelDelta == 0) &&
+                ocrMatched &&
+                quickRedactCount >= 1 &&
+                redactedRemoved
 
             if !pngDeclaredPrimary {
                 notes.append("Primary pasteboard type was not public.png: \(pbTypes)")
+            }
+            if !ocrMatched {
+                notes.append("Synthetic OCR failed to recognize alice@example.com")
+            }
+            if quickRedactCount < 1 || !redactedRemoved {
+                notes.append("Quick Redact check failed: detected=\(quickRedactCount), removed=\(redactedRemoved)")
             }
 
             if !patternDiff.dimensionsMatch || patternDiff.maxChannelDelta > 3 {
@@ -260,6 +327,9 @@ final class SelfTestRunner {
                 pasteboardDPIHeight: pbDPI?.dpiHeight ?? 0,
                 pasteboardPixelMaxDelta: pbDiff?.maxChannelDelta ?? 255,
                 pasteboardEncodeMs: encodeMs,
+                ocrTranscriptMatched: ocrMatched,
+                quickRedactDetectedCount: quickRedactCount,
+                redactedTextRemovedFromOCR: redactedRemoved,
                 notes: notes
             )
             writeReport(report)
@@ -289,6 +359,9 @@ final class SelfTestRunner {
                 pasteboardDPIHeight: 0,
                 pasteboardPixelMaxDelta: 255,
                 pasteboardEncodeMs: 0,
+                ocrTranscriptMatched: false,
+                quickRedactDetectedCount: 0,
+                redactedTextRemovedFromOCR: false,
                 notes: notes
             )
             writeReport(report)

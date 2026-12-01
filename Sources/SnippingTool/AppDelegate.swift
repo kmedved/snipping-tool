@@ -14,7 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let clipboardService = ClipboardService()
     private let toastController = ThumbnailToastController()
     private let onboardingController = OnboardingWindowController()
-    private lazy var editorController = EditorWindowController(
+    private lazy var editorManager = EditorWindowManager(
         settings: settings,
         autoSaveStore: autoSaveStore,
         clipboardService: clipboardService
@@ -38,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         MainMenuBuilder.installMainMenu(
             appName: "Snipping Tool",
             onNewSnip: #selector(menuNewSnipFromWindow),
+            onNewTab: #selector(menuNewTab),
             onSaveAs: #selector(menuSaveAs),
             onCopy: #selector(menuCopy),
             onCopy1x: #selector(menuCopy1x),
@@ -81,7 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !captureEngine.hasScreenRecordingPermission {
             onboardingController.show()
         } else {
-            editorController.showEmptyOrCurrent()
+            editorManager.showEmptyOrCurrent()
         }
         return true
     }
@@ -91,13 +92,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.registerCurrentHotkey()
         }
 
-        editorController.onRequestNewSnip = { [weak self] in
+        editorManager.onRequestNewSnip = { [weak self] in
             self?.triggerSnip(fromOwnWindow: true)
         }
-        editorController.onOpenSettings = { [weak self] in
+        editorManager.onOpenSettings = { [weak self] in
             self?.settingsController.show()
         }
-        editorController.onVisibilityChanged = { [weak self] _ in
+        editorManager.onVisibilityChanged = { [weak self] in
             self?.updateActivationPolicy()
         }
 
@@ -110,7 +111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func updateActivationPolicy() {
-        let shouldBeRegular = editorController.isVisible || settingsController.isVisible
+        let shouldBeRegular = editorManager.hasVisibleEditor || settingsController.isVisible
         let target: NSApplication.ActivationPolicy = shouldBeRegular ? .regular : .accessory
         if NSApp.activationPolicy() != target {
             NSApp.setActivationPolicy(target)
@@ -283,8 +284,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateStatusItemAppearance(button: statusItem?.button, countdown: 0)
     }
 
+    @objc private func menuNewTab() {
+        editorManager.openNewTab()
+    }
+
     @objc private func menuOpenWindow() {
-        editorController.showEmptyOrCurrent()
+        editorManager.showEmptyOrCurrent()
     }
 
     @objc private func menuSelectMode(_ sender: NSMenuItem) {
@@ -303,7 +308,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         else {
             return
         }
-        editorController.openRecent(entry)
+        editorManager.openRecent(entry)
     }
 
     @objc private func menuOpenScreenshotsFolder() {
@@ -325,12 +330,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func menuSaveAs() {
-        editorController.saveCurrentAs()
+        editorManager.activeController?.saveCurrentAs()
     }
 
     @objc private func menuCopy() {
         // When editing text or in interactive Live Text mode, let the focused responder copy text.
-        if editorController.state.activeTool == .liveText {
+        if editorManager.activeController?.state.activeTool == .liveText {
             if NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil) {
                 return
             }
@@ -339,27 +344,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSApp.sendAction(#selector(NSText.copy(_:)), to: responder, from: nil)
             return
         }
-        editorController.copyCurrent(downscaleTo1x: settings.copyAt1x)
+        editorManager.activeController?.copyCurrent(downscaleTo1x: settings.copyAt1x)
     }
 
     @objc private func menuCopy1x() {
-        editorController.copyCurrent(downscaleTo1x: true)
+        editorManager.activeController?.copyCurrent(downscaleTo1x: true)
     }
 
     @objc private func menuZoomIn() {
-        editorController.zoomIn()
+        editorManager.activeController?.zoomIn()
     }
 
     @objc private func menuZoomOut() {
-        editorController.zoomOut()
+        editorManager.activeController?.zoomOut()
     }
 
     @objc private func menuZoomFit() {
-        editorController.zoomToFit()
+        editorManager.activeController?.zoomToFit()
     }
 
     @objc private func menuZoomActual() {
-        editorController.zoomActualSize()
+        editorManager.activeController?.zoomActualSize()
     }
 
     // MARK: - Core Snip Loop
@@ -495,6 +500,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let doc = SnipDocument(baseImage: image, scaleFactor: scale, captureMode: mode)
             await handleCapturedDocument(doc, displayGeometry: geom, openEditorDirectly: openEditorDirectly)
 
+        case .capturedFrozenWindow(let candidate, let frozenCrop, let scale, let geom):
+            let refined = await captureEngine.refineWindowCropCorners(
+                windowID: candidate.windowID,
+                frozenCrop: frozenCrop,
+                timeoutMs: 250
+            )
+            let doc = SnipDocument(baseImage: refined, scaleFactor: scale, captureMode: .window)
+            await handleCapturedDocument(doc, displayGeometry: geom, openEditorDirectly: openEditorDirectly)
+
         case .requestedIsolatedWindow(let candidate, let fallbackImage, let scale, let geom):
             let finalImage: CGImage
             do {
@@ -535,7 +549,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
 
         if openEditorDirectly || settings.postHotkeyBehavior == .openEditor {
-            editorController.openDocument(doc, autoSavedURL: autoSavedURL, copiedChangeCount: copiedChangeCount)
+            editorManager.openDocument(doc, autoSavedURL: autoSavedURL, copiedChangeCount: copiedChangeCount)
         } else if settings.postHotkeyBehavior == .toast {
             toastController.show(
                 document: doc,
@@ -543,7 +557,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 copiedAt1x: copiedAt1x,
                 displayGeometry: displayGeometry,
                 onOpenEditor: { [weak self] in
-                    self?.editorController.openDocument(
+                    self?.editorManager.openDocument(
                         doc,
                         autoSavedURL: autoSavedURL,
                         copiedChangeCount: copiedChangeCount

@@ -587,8 +587,15 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
     var onRequestNewSnip: (() -> Void)?
     var onOpenSettings: (() -> Void)?
     var onVisibilityChanged: ((Bool) -> Void)?
+    var onClosed: ((EditorWindowController) -> Void)?
 
     var isVisible: Bool { window?.isVisible == true }
+    var nsWindow: NSWindow? { window }
+
+    func prepareWindowForTabbing() -> NSWindow {
+        ensureWindow()
+        return window!
+    }
 
     init(settings: SettingsStore, autoSaveStore: AutoSaveStore, clipboardService: ClipboardService) {
         self.settings = settings
@@ -817,6 +824,7 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
         scrollView?.canvasView.commitActiveTextIfNeeded()
         autoRecopyIfStillOwner()
         onVisibilityChanged?(false)
+        onClosed?(self)
     }
 
     /// Re-copies annotated flattened image when the Editor resigns active or closes ONLY IF

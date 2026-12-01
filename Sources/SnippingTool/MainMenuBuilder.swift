@@ -4,6 +4,7 @@ enum MainMenuBuilder {
     static func installMainMenu(
         appName: String = "Snipping Tool",
         onNewSnip: Selector,
+        onNewTab: Selector,
         onSaveAs: Selector,
         onCopy: Selector,
         onCopy1x: Selector,
@@ -38,6 +39,8 @@ enum MainMenuBuilder {
         let fileMenu = NSMenu(title: "File")
         let newItem = fileMenu.addItem(withTitle: "New Snip", action: onNewSnip, keyEquivalent: "n")
         newItem.target = target
+        let newTabItem = fileMenu.addItem(withTitle: "New Tab", action: onNewTab, keyEquivalent: "t")
+        newTabItem.target = target
         fileMenu.addItem(.separator())
         let saveItem = fileMenu.addItem(withTitle: "Save As…", action: onSaveAs, keyEquivalent: "s")
         saveItem.target = target

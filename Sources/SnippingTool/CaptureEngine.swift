@@ -181,6 +181,39 @@ final class CaptureEngine {
         return srgb
     }
 
+    /// Refines a frozen-frame window crop by masking out transparent rounded-corner wedges
+    /// (`min(1, 8 * alpha_live)`) if an isolated capture returns within `timeoutMs` with matching dimensions.
+    /// Falls back cleanly to `frozenCrop` on timeout, resize, or failure.
+    func refineWindowCropCorners(
+        windowID: CGWindowID,
+        frozenCrop: CGImage,
+        timeoutMs: Int = 250
+    ) async -> CGImage {
+        guard let scWindow = cachedWindowsByID[windowID] else {
+            return frozenCrop
+        }
+        let filterBox = SendableFilter(filter: SCContentFilter(desktopIndependentWindow: scWindow))
+        let liveImage: CGImage? = await withTaskGroup(of: CGImage?.self) { group in
+            group.addTask {
+                try? await captureSDRImage(filterBox, ignoreShadows: true, includeChildWindows: true)
+            }
+            group.addTask {
+                try? await Task.sleep(for: .milliseconds(timeoutMs))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+
+        guard let liveImage,
+              let masked = WindowCornerMask.applyCornerAlphaMask(frozenRGB: frozenCrop, liveAlphaSource: liveImage)
+        else {
+            return frozenCrop
+        }
+        return masked
+    }
+
     func currentDisplayLayout() -> DisplaySpaceLayout? {
         let screens = NSScreen.screens
         guard let primary = screens.first else { return nil }

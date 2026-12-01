@@ -61,6 +61,11 @@ final class OverlayCanvasView: NSView {
     private let freeformLayer = CAShapeLayer()
     private let badgeContainer = NSView()
     private let badgeLabel = NSTextField(labelWithString: "")
+    private let loupeContainer = NSView()
+    private let loupeImageLayer = CALayer()
+    private let loupeCrosshairLayer = CAShapeLayer()
+    private let loupeInfoLabel = NSTextField(labelWithString: "")
+    private let frozenImage: CGImage
     private var pillHostingView: NSHostingView<OverlayModePillView>?
 
     private var mode: CaptureMode
@@ -88,6 +93,7 @@ final class OverlayCanvasView: NSView {
         hideScrimForAlignmentTest: Bool = false
     ) {
         self.geometry = frozenFrame.geometry
+        self.frozenImage = frozenFrame.image
         self.layout = layout
         self.windowsFrontToBack = windowsFrontToBack
         self.mode = initialMode
@@ -135,6 +141,9 @@ final class OverlayCanvasView: NSView {
         CATransaction.commit()
 
         setupBadge()
+        if !hideScrimForAlignmentTest {
+            setupLoupe()
+        }
         if showModePill && !hideScrimForAlignmentTest {
             setupModePill(state: pillState)
         }
@@ -172,6 +181,95 @@ final class OverlayCanvasView: NSView {
         badgeLabel.drawsBackground = false
         badgeContainer.addSubview(badgeLabel)
         addSubview(badgeContainer)
+    }
+
+    private func setupLoupe() {
+        let size: CGFloat = 108
+        let footerH: CGFloat = 20
+        loupeContainer.frame = CGRect(x: 0, y: 0, width: size, height: size + footerH)
+        loupeContainer.wantsLayer = true
+        loupeContainer.layer?.cornerRadius = 10
+        loupeContainer.layer?.masksToBounds = true
+        loupeContainer.layer?.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 0.92).cgColor
+        loupeContainer.layer?.borderColor = NSColor.white.withAlphaComponent(0.32).cgColor
+        loupeContainer.layer?.borderWidth = 1.2
+        loupeContainer.isHidden = true
+
+        loupeImageLayer.frame = CGRect(x: 0, y: 0, width: size, height: size)
+        loupeImageLayer.magnificationFilter = .nearest
+        loupeImageLayer.minificationFilter = .nearest
+        loupeImageLayer.contentsGravity = .resize
+        loupeContainer.layer?.addSublayer(loupeImageLayer)
+
+        loupeCrosshairLayer.frame = loupeImageLayer.frame
+        let ch = CGMutablePath()
+        let mid = size * 0.5
+        ch.move(to: CGPoint(x: mid, y: 0)); ch.addLine(to: CGPoint(x: mid, y: size))
+        ch.move(to: CGPoint(x: 0, y: mid)); ch.addLine(to: CGPoint(x: size, y: mid))
+        ch.addRect(CGRect(x: mid - 3, y: mid - 3, width: 6, height: 6))
+        loupeCrosshairLayer.path = ch
+        loupeCrosshairLayer.strokeColor = NSColor.white.withAlphaComponent(0.82).cgColor
+        loupeCrosshairLayer.fillColor = NSColor.clear.cgColor
+        loupeCrosshairLayer.lineWidth = 1.0
+        loupeContainer.layer?.addSublayer(loupeCrosshairLayer)
+
+        loupeInfoLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium)
+        loupeInfoLabel.textColor = .white
+        loupeInfoLabel.alignment = .center
+        loupeInfoLabel.isBordered = false
+        loupeInfoLabel.isEditable = false
+        loupeInfoLabel.drawsBackground = false
+        loupeInfoLabel.frame = CGRect(x: 2, y: size + 3, width: size - 4, height: 14)
+        loupeContainer.addSubview(loupeInfoLabel)
+        addSubview(loupeContainer)
+    }
+
+    private func updateLoupe(atLocalPoint pt: CGPoint) {
+        guard !hideScrimForAlignmentTest, (mode == .rectangle || mode == .freeform) else {
+            loupeContainer.isHidden = true
+            return
+        }
+        if let pill = pillHostingView, !pill.isHidden, pill.frame.contains(pt) {
+            loupeContainer.isHidden = true
+            return
+        }
+
+        let pxX = max(0, min(frozenImage.width - 1, Int((pt.x * geometry.scaleFactor).rounded())))
+        let pxY = max(0, min(frozenImage.height - 1, Int((pt.y * geometry.scaleFactor).rounded())))
+        let halfPatch = 13 // 26x26 source pixels zoomed ~4x into 108x108 loupe
+        let sx = max(0, min(frozenImage.width - halfPatch * 2, pxX - halfPatch))
+        let sy = max(0, min(frozenImage.height - halfPatch * 2, pxY - halfPatch))
+        let patchRect = CGRect(x: sx, y: sy, width: min(halfPatch * 2, frozenImage.width), height: min(halfPatch * 2, frozenImage.height))
+
+        guard let patch = frozenImage.cropping(to: patchRect) else { return }
+
+        // Read center pixel sRGB HEX
+        var hex = ""
+        if let centerImg = frozenImage.cropping(to: CGRect(x: pxX, y: pxY, width: 1, height: 1)),
+           let bytes = ImageEncoder.rgba8Bytes(for: centerImg),
+           bytes.count >= 3
+        {
+            hex = String(format: "#%02X%02X%02X", bytes[0], bytes[1], bytes[2])
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        loupeImageLayer.contents = patch
+        CATransaction.commit()
+
+        loupeInfoLabel.stringValue = "\(pxX),\(pxY) \(hex)"
+
+        let lw = loupeContainer.frame.width
+        let lh = loupeContainer.frame.height
+        let offset: CGFloat = 22
+        var lx = pt.x + offset
+        var ly = pt.y + offset
+        if lx + lw > bounds.width - 10 { lx = pt.x - lw - offset }
+        if ly + lh > bounds.height - 10 { ly = pt.y - lh - offset }
+        lx = max(10, min(bounds.width - lw - 10, lx))
+        ly = max(geometry.safeAreaTop + 10, min(bounds.height - lh - 10, ly))
+        loupeContainer.frame.origin = CGPoint(x: lx.rounded(), y: ly.rounded())
+        loupeContainer.isHidden = false
     }
 
     private func setupModePill(state: OverlayModePillState) {
@@ -263,15 +361,18 @@ final class OverlayCanvasView: NSView {
         let pt = convert(event.locationInWindow, from: nil)
         switch mode {
         case .window:
+            loupeContainer.isHidden = true
             updateWindowHover(atLocalPoint: pt)
         case .fullScreen:
+            loupeContainer.isHidden = true
             updateFullScreenHover(active: true)
         case .rectangle, .freeform:
-            break
+            updateLoupe(atLocalPoint: pt)
         }
     }
 
     override func mouseExited(with event: NSEvent) {
+        loupeContainer.isHidden = true
         if mode == .fullScreen {
             updateFullScreenHover(active: false)
         } else if mode == .window {
@@ -362,6 +463,7 @@ final class OverlayCanvasView: NSView {
             lastDragPoint = clampedPt
             updateScrimAndBorder(selectionRect: rect, accentBorder: false)
             showDimensionsBadge(forLocalRect: rect)
+            updateLoupe(atLocalPoint: clampedPt)
 
         case .freeform:
             if let last = freeformPoints.last {
@@ -371,6 +473,7 @@ final class OverlayCanvasView: NSView {
                     updateFreeformPath()
                 }
             }
+            updateLoupe(atLocalPoint: clampedPt)
 
         case .window, .fullScreen:
             break
@@ -415,6 +518,7 @@ final class OverlayCanvasView: NSView {
 
     private func updateModeVisuals() {
         hideBadge()
+        loupeContainer.isHidden = true
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         freeformLayer.path = nil
@@ -645,6 +749,7 @@ private nonisolated final class OverlayWatchdog: @unchecked Sendable {
 
 enum OverlayOutcome {
     case captured(image: CGImage, scaleFactor: CGFloat, mode: CaptureMode, displayGeometry: DisplayGeometry)
+    case capturedFrozenWindow(candidate: WindowCandidate, frozenCrop: CGImage, scaleFactor: CGFloat, displayGeometry: DisplayGeometry)
     case requestedIsolatedWindow(candidate: WindowCandidate, fallbackImage: CGImage, scaleFactor: CGFloat, displayGeometry: DisplayGeometry)
     case cancelled
 }
@@ -811,7 +916,12 @@ final class OverlayController {
                     displayGeometry: geometry
                 ))
             } else {
-                dismiss(outcome: .captured(image: frozenCrop, scaleFactor: geometry.scaleFactor, mode: .window, displayGeometry: geometry))
+                dismiss(outcome: .capturedFrozenWindow(
+                    candidate: candidate,
+                    frozenCrop: frozenCrop,
+                    scaleFactor: geometry.scaleFactor,
+                    displayGeometry: geometry
+                ))
             }
 
         case .fullScreen(let geometry):

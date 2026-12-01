@@ -402,4 +402,42 @@ struct RendererAndAnnotationTests {
         let simplified = StrokeGeometry.simplifyRDP(dense, epsilon: 0.5)
         #expect(simplified.count == 2)
     }
+
+    @Test("Window corner mask removes alpha=0 wedges while keeping partial vibrancy opaque")
+    func windowCornerMasking() throws {
+        // 4x4 opaque red frozen crop
+        let frozen = makeSolidImage(width: 4, height: 4, color: .red)
+
+        // 4x4 live alpha mask: (0,0) has alpha=0 (corner wedge), (1,1) has alpha=128 (vibrancy), (2,2) alpha=255
+        var maskBytes = [UInt8](repeating: 255, count: 4 * 4 * 4)
+        maskBytes[3] = 0 // pixel (0,0) transparent corner wedge
+        maskBytes[(1 * 4 + 1) * 4 + 3] = 128 // pixel (1,1) translucent glass vibrancy
+        let provider = try #require(CGDataProvider(data: Data(maskBytes) as CFData))
+        let liveMask = try #require(CGImage(
+            width: 4,
+            height: 4,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: 16,
+            space: ImageEncoder.sRGBColorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        ))
+
+        let masked = try #require(WindowCornerMask.applyCornerAlphaMask(frozenRGB: frozen, liveAlphaSource: liveMask))
+        let corner = try pixelRGB(in: masked, x: 0, y: 0)
+        let vibrancy = try pixelRGB(in: masked, x: 1, y: 1)
+        let interior = try pixelRGB(in: masked, x: 2, y: 2)
+
+        #expect(corner == (0, 0, 0, 0))
+        #expect(vibrancy.3 == 255)
+        #expect(vibrancy == interior)
+
+        // Dimension mismatch must return nil (safe fallback to raw crop)
+        let differentSize = makeSolidImage(width: 5, height: 4, color: .white)
+        #expect(WindowCornerMask.applyCornerAlphaMask(frozenRGB: frozen, liveAlphaSource: differentSize) == nil)
+    }
 }
