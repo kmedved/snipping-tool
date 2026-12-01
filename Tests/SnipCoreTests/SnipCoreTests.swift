@@ -173,3 +173,81 @@ struct ImageEncoderTests {
         #expect(entries == ["test.png"])
     }
 }
+
+@Suite("SnipCore Freeform & Window Hit Testing")
+struct FreeformAndWindowTests {
+    @Test("Freeform lasso clips to transparent bounding box using nonzero winding")
+    func freeformLassoClip() throws {
+        let source = try #require(ImageEncoder.makeTestPatternImage(width: 200, height: 200))
+        let display = DisplayGeometry(
+            displayID: 1,
+            cgBounds: CGGlobalRect(x: 0, y: 0, width: 100, height: 100),
+            appKitFrame: AppKitGlobalRect(x: 0, y: 0, width: 100, height: 100),
+            scaleFactor: 2.0
+        )
+        // Diamond centered at (50, 50) in local points -> pixels (100, 100), radius 25pt (50px)
+        let diamond: [CGPoint] = [
+            CGPoint(x: 50, y: 25),
+            CGPoint(x: 75, y: 50),
+            CGPoint(x: 50, y: 75),
+            CGPoint(x: 25, y: 50),
+        ]
+        let clipped = try #require(
+            FreeformMask.extractFreeformSnip(from: source, localFlippedPoints: diamond, display: display)
+        )
+        #expect(clipped.width == 100)
+        #expect(clipped.height == 100)
+        let bytes = try #require(ImageEncoder.rgba8Bytes(for: clipped))
+
+        // Corner pixel (0, 0) outside the diamond must be transparent (alpha == 0)
+        #expect(bytes[3] == 0)
+        // Center pixel (50, 50) inside the diamond must be opaque (alpha == 255)
+        let centerIdx = (50 * clipped.width + 50) * 4
+        #expect(bytes[centerIdx + 3] == 255)
+    }
+
+    @Test("Window hit-testing picks topmost window and flags cross-app overlap")
+    func windowHitTesting() {
+        let topOtherApp = WindowCandidate(
+            windowID: 10,
+            ownerPID: 200,
+            ownerName: "Slack",
+            title: "Slack",
+            layer: 0,
+            cgBounds: CGGlobalRect(x: 100, y: 100, width: 300, height: 300)
+        )
+        let bottomTarget = WindowCandidate(
+            windowID: 20,
+            ownerPID: 300,
+            ownerName: "Safari",
+            title: "Docs",
+            layer: 0,
+            cgBounds: CGGlobalRect(x: 0, y: 0, width: 500, height: 500)
+        )
+        let nonOverlapping = WindowCandidate(
+            windowID: 30,
+            ownerPID: 400,
+            ownerName: "Notes",
+            title: "Notes",
+            layer: 0,
+            cgBounds: CGGlobalRect(x: 600, y: 0, width: 300, height: 300)
+        )
+
+        let windows = [topOtherApp, bottomTarget, nonOverlapping]
+
+        // Clicking inside overlap hits top window (not overlapped itself)
+        let hitTop = WindowHitTester.hitTest(at: CGGlobalPoint(x: 150, y: 150), in: windows)
+        #expect(hitTop?.window.windowID == 10)
+        #expect(hitTop?.isOverlappedByHigherWindow == false)
+
+        // Clicking exposed corner of bottomTarget hits bottomTarget and flags overlap by Slack
+        let hitBottom = WindowHitTester.hitTest(at: CGGlobalPoint(x: 20, y: 20), in: windows)
+        #expect(hitBottom?.window.windowID == 20)
+        #expect(hitBottom?.isOverlappedByHigherWindow == true)
+
+        // Clicking non-overlapping window is clean
+        let hitRight = WindowHitTester.hitTest(at: CGGlobalPoint(x: 650, y: 50), in: windows)
+        #expect(hitRight?.window.windowID == 30)
+        #expect(hitRight?.isOverlappedByHigherWindow == false)
+    }
+}

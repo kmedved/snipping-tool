@@ -1,13 +1,24 @@
 import AppKit
 
 enum MainMenuBuilder {
-    static func installMainMenu(appName: String = "Snipping Tool") {
+    static func installMainMenu(
+        appName: String = "Snipping Tool",
+        onNewSnip: Selector,
+        onSaveAs: Selector,
+        onCopy: Selector,
+        onCopy1x: Selector,
+        onOpenSettings: Selector,
+        target: AnyObject
+    ) {
         let mainMenu = NSMenu()
 
         // App menu
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "About \(appName)", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        let settingsItem = appMenu.addItem(withTitle: "Settings…", action: onOpenSettings, keyEquivalent: ",")
+        settingsItem.target = target
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Hide \(appName)", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
@@ -21,6 +32,12 @@ enum MainMenuBuilder {
         // File menu
         let fileMenuItem = NSMenuItem()
         let fileMenu = NSMenu(title: "File")
+        let newItem = fileMenu.addItem(withTitle: "New Snip", action: onNewSnip, keyEquivalent: "n")
+        newItem.target = target
+        fileMenu.addItem(.separator())
+        let saveItem = fileMenu.addItem(withTitle: "Save As…", action: onSaveAs, keyEquivalent: "s")
+        saveItem.target = target
+        fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         fileMenuItem.submenu = fileMenu
         mainMenu.addItem(fileMenuItem)
@@ -33,7 +50,11 @@ enum MainMenuBuilder {
         redoItem.keyEquivalentModifierMask = [.command, .shift]
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        let copyItem = editMenu.addItem(withTitle: "Copy", action: onCopy, keyEquivalent: "c")
+        copyItem.target = target
+        let copy1xItem = editMenu.addItem(withTitle: "Copy at 1× Scale", action: onCopy1x, keyEquivalent: "c")
+        copy1xItem.keyEquivalentModifierMask = [.command, .option]
+        copy1xItem.target = target
         editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenuItem.submenu = editMenu

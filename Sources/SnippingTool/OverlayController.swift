@@ -3,6 +3,7 @@ import CoreGraphics
 import Foundation
 import QuartzCore
 import SnipCore
+import SwiftUI
 
 /// Borderless non-activating panel used to present the frozen display frame over all Spaces
 /// including full-screen apps.
@@ -38,25 +39,59 @@ final class OverlayPanel: NSPanel {
     }
 }
 
+enum OverlaySelectionResult {
+    case rectangle(display: DisplayGeometry, localRect: CGRect)
+    case freeform(display: DisplayGeometry, localPoints: [CGPoint])
+    case window(display: DisplayGeometry, candidate: WindowCandidate, requestIsolated: Bool)
+    case fullScreen(display: DisplayGeometry)
+}
+
 /// Flipped display-local overlay view displaying the frozen frame via `layer.contents`
-/// with a `CAShapeLayer` even-odd dimming scrim and rectangle selection marquee.
+/// with a `CAShapeLayer` even-odd dimming scrim and support for all 4 capture modes.
 final class OverlayCanvasView: NSView {
     let geometry: DisplayGeometry
+    let layout: DisplaySpaceLayout
+    let windowsFrontToBack: [WindowCandidate]
+    let hideScrimForAlignmentTest: Bool
+    var windowCaptureIsolatedDefault: Bool
+
     private let imageLayer = CALayer()
     private let scrimLayer = CAShapeLayer()
     private let borderLayer = CAShapeLayer()
+    private let freeformLayer = CAShapeLayer()
+    private let badgeContainer = NSView()
+    private let badgeLabel = NSTextField(labelWithString: "")
+    private var pillHostingView: NSHostingView<OverlayModePillView>?
 
+    private var mode: CaptureMode
     private var dragOrigin: CGPoint?
     private var currentRect: CGRect?
+    private var freeformPoints: [CGPoint] = []
+    private var hoveredWindow: WindowHitResult?
     private var isSpaceRepositioning = false
     private var lastDragPoint: CGPoint = .zero
-    private var hideScrimForAlignmentTest: Bool
+    private var isDragging = false
 
-    var onSelectionComplete: ((DisplayGeometry, CGRect) -> Void)?
+    var onSelect: ((OverlaySelectionResult) -> Void)?
+    var onModeChangeRequested: ((CaptureMode) -> Void)?
     var onCancel: (() -> Void)?
 
-    init(frame: CGRect, frozenFrame: FrozenDisplayFrame, hideScrimForAlignmentTest: Bool = false) {
+    init(
+        frame: CGRect,
+        frozenFrame: FrozenDisplayFrame,
+        layout: DisplaySpaceLayout,
+        windowsFrontToBack: [WindowCandidate],
+        initialMode: CaptureMode,
+        windowCaptureIsolatedDefault: Bool,
+        showModePill: Bool,
+        pillState: OverlayModePillState,
+        hideScrimForAlignmentTest: Bool = false
+    ) {
         self.geometry = frozenFrame.geometry
+        self.layout = layout
+        self.windowsFrontToBack = windowsFrontToBack
+        self.mode = initialMode
+        self.windowCaptureIsolatedDefault = windowCaptureIsolatedDefault
         self.hideScrimForAlignmentTest = hideScrimForAlignmentTest
         super.init(frame: frame)
 
@@ -85,12 +120,34 @@ final class OverlayCanvasView: NSView {
 
         borderLayer.frame = bounds
         borderLayer.fillColor = NSColor.clear.cgColor
-        borderLayer.strokeColor = NSColor.white.withAlphaComponent(0.95).cgColor
+        borderLayer.strokeColor = NSColor.white.withAlphaComponent(0.96).cgColor
         borderLayer.lineWidth = 1.5
         rootLayer.addSublayer(borderLayer)
 
-        updateScrimAndBorder(selection: nil)
+        freeformLayer.frame = bounds
+        freeformLayer.fillColor = NSColor.clear.cgColor
+        freeformLayer.strokeColor = NSColor.white.cgColor
+        freeformLayer.lineWidth = 2.0
+        freeformLayer.lineCap = .round
+        freeformLayer.lineJoin = .round
+        rootLayer.addSublayer(freeformLayer)
+
         CATransaction.commit()
+
+        setupBadge()
+        if showModePill && !hideScrimForAlignmentTest {
+            setupModePill(state: pillState)
+        }
+
+        let tracking = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(tracking)
+
+        updateModeVisuals()
     }
 
     @available(*, unavailable)
@@ -100,20 +157,93 @@ final class OverlayCanvasView: NSView {
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    private func setupBadge() {
+        badgeContainer.wantsLayer = true
+        badgeContainer.layer?.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 0.86).cgColor
+        badgeContainer.layer?.cornerRadius = 6
+        badgeContainer.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        badgeContainer.layer?.borderWidth = 1
+        badgeContainer.isHidden = true
+
+        badgeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        badgeLabel.textColor = .white
+        badgeLabel.isBordered = false
+        badgeLabel.isEditable = false
+        badgeLabel.drawsBackground = false
+        badgeContainer.addSubview(badgeLabel)
+        addSubview(badgeContainer)
+    }
+
+    private func setupModePill(state: OverlayModePillState) {
+        let pillView = OverlayModePillView(
+            state: state,
+            onSelectMode: { [weak self] newMode in
+                self?.onModeChangeRequested?(newMode)
+            },
+            onCancel: { [weak self] in
+                self?.onCancel?()
+            }
+        )
+        let hosting = NSHostingView(rootView: pillView)
+        let size = hosting.fittingSize
+        let x = ((bounds.width - size.width) / 2.0).rounded()
+        let y = (geometry.safeAreaTop + 14.0).rounded()
+        hosting.frame = CGRect(x: x, y: y, width: size.width, height: size.height)
+        addSubview(hosting)
+        pillHostingView = hosting
+    }
+
+    func setMode(_ newMode: CaptureMode) {
+        guard mode != newMode else { return }
+        mode = newMode
+        dragOrigin = nil
+        currentRect = nil
+        freeformPoints.removeAll()
+        hoveredWindow = nil
+        isDragging = false
+        isSpaceRepositioning = false
+        pillHostingView?.isHidden = false
+        updateModeVisuals()
+        window?.invalidateCursorRects(for: self)
+
+        if mode == .window {
+            updateWindowHoverAtCurrentMouse()
+        }
+    }
+
     override func resetCursorRects() {
-        addCursorRect(bounds, cursor: .crosshair)
+        let cursor: NSCursor = (mode == .window || mode == .fullScreen) ? .pointingHand : .crosshair
+        addCursorRect(bounds, cursor: cursor)
     }
 
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 { // Escape
+        switch event.keyCode {
+        case 53: // Escape
             onCancel?()
             return
-        }
-        if event.keyCode == 49, dragOrigin != nil { // Space while dragging -> move marquee
-            isSpaceRepositioning = true
+        case 49: // Space
+            if isDragging && mode == .rectangle {
+                isSpaceRepositioning = true
+            } else if !isDragging {
+                let next: CaptureMode = (mode == .window) ? .rectangle : .window
+                onModeChangeRequested?(next)
+            }
             return
+        case 18: // 1
+            onModeChangeRequested?(.rectangle)
+            return
+        case 19: // 2
+            onModeChangeRequested?(.freeform)
+            return
+        case 20: // 3
+            onModeChangeRequested?(.window)
+            return
+        case 21: // 4
+            onModeChangeRequested?(.fullScreen)
+            return
+        default:
+            super.keyDown(with: event)
         }
-        super.keyDown(with: event)
     }
 
     override func keyUp(with event: NSEvent) {
@@ -128,92 +258,329 @@ final class OverlayCanvasView: NSView {
         onCancel?()
     }
 
+    override func mouseMoved(with event: NSEvent) {
+        guard !hideScrimForAlignmentTest else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        switch mode {
+        case .window:
+            updateWindowHover(atLocalPoint: pt)
+        case .fullScreen:
+            updateFullScreenHover(active: true)
+        case .rectangle, .freeform:
+            break
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if mode == .fullScreen {
+            updateFullScreenHover(active: false)
+        } else if mode == .window {
+            hoveredWindow = nil
+            updateScrimAndBorder(selectionRect: nil, accentBorder: false)
+            hideBadge()
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        dragOrigin = pt
-        lastDragPoint = pt
-        currentRect = CGRect(origin: pt, size: .zero)
-        isSpaceRepositioning = false
-        updateScrimAndBorder(selection: currentRect)
+        // Never start a selection if clicking inside the floating mode pill.
+        if let pill = pillHostingView, !pill.isHidden, pill.frame.contains(pt) {
+            return
+        }
+
+        switch mode {
+        case .rectangle:
+            dragOrigin = pt
+            lastDragPoint = pt
+            currentRect = CGRect(origin: pt, size: .zero)
+            isDragging = true
+            isSpaceRepositioning = false
+            pillHostingView?.isHidden = true
+            updateScrimAndBorder(selectionRect: currentRect, accentBorder: false)
+
+        case .freeform:
+            freeformPoints = [pt]
+            isDragging = true
+            pillHostingView?.isHidden = true
+            updateFreeformPath()
+
+        case .window:
+            updateWindowHover(atLocalPoint: pt)
+            if let hit = hoveredWindow {
+                let optionHeld = event.modifierFlags.contains(.option)
+                let requestIsolated = windowCaptureIsolatedDefault != optionHeld
+                onSelect?(.window(display: geometry, candidate: hit.window, requestIsolated: requestIsolated))
+            } else {
+                onCancel?()
+            }
+
+        case .fullScreen:
+            onSelect?(.fullScreen(display: geometry))
+        }
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard var origin = dragOrigin else { return }
+        guard isDragging else { return }
         let pt = convert(event.locationInWindow, from: nil)
+        let clampedPt = CGPoint(
+            x: max(0, min(bounds.width, pt.x)),
+            y: max(0, min(bounds.height, pt.y))
+        )
 
-        if isSpaceRepositioning, var rect = currentRect {
-            let dx = pt.x - lastDragPoint.x
-            let dy = pt.y - lastDragPoint.y
-            rect.origin.x = max(0, min(bounds.width - rect.width, rect.origin.x + dx))
-            rect.origin.y = max(0, min(bounds.height - rect.height, rect.origin.y + dy))
-            origin = CGPoint(x: origin.x + dx, y: origin.y + dy)
-            dragOrigin = origin
+        switch mode {
+        case .rectangle:
+            guard var origin = dragOrigin else { return }
+            if isSpaceRepositioning, var rect = currentRect {
+                let dx = clampedPt.x - lastDragPoint.x
+                let dy = clampedPt.y - lastDragPoint.y
+                rect.origin.x = max(0, min(bounds.width - rect.width, rect.origin.x + dx))
+                rect.origin.y = max(0, min(bounds.height - rect.height, rect.origin.y + dy))
+                origin = CGPoint(x: origin.x + dx, y: origin.y + dy)
+                dragOrigin = origin
+                currentRect = rect
+                lastDragPoint = clampedPt
+                updateScrimAndBorder(selectionRect: rect, accentBorder: false)
+                showDimensionsBadge(forLocalRect: rect)
+                return
+            }
+
+            var dx = clampedPt.x - origin.x
+            var dy = clampedPt.y - origin.y
+            if event.modifierFlags.contains(.shift) {
+                let side = max(abs(dx), abs(dy))
+                dx = dx >= 0 ? side : -side
+                dy = dy >= 0 ? side : -side
+            }
+            let rect = CGRect(
+                x: min(origin.x, origin.x + dx),
+                y: min(origin.y, origin.y + dy),
+                width: abs(dx),
+                height: abs(dy)
+            ).intersection(bounds)
+
             currentRect = rect
-            lastDragPoint = pt
-            updateScrimAndBorder(selection: rect)
-            return
+            lastDragPoint = clampedPt
+            updateScrimAndBorder(selectionRect: rect, accentBorder: false)
+            showDimensionsBadge(forLocalRect: rect)
+
+        case .freeform:
+            if let last = freeformPoints.last {
+                let distSq = (clampedPt.x - last.x) * (clampedPt.x - last.x) + (clampedPt.y - last.y) * (clampedPt.y - last.y)
+                if distSq >= 2.25 {
+                    freeformPoints.append(clampedPt)
+                    updateFreeformPath()
+                }
+            }
+
+        case .window, .fullScreen:
+            break
         }
-
-        let clampedX = max(0, min(bounds.width, pt.x))
-        let clampedY = max(0, min(bounds.height, pt.y))
-        var dx = clampedX - origin.x
-        var dy = clampedY - origin.y
-
-        if event.modifierFlags.contains(.shift) {
-            let side = max(abs(dx), abs(dy))
-            dx = dx >= 0 ? side : -side
-            dy = dy >= 0 ? side : -side
-        }
-
-        let rect = CGRect(
-            x: min(origin.x, origin.x + dx),
-            y: min(origin.y, origin.y + dy),
-            width: abs(dx),
-            height: abs(dy)
-        ).intersection(bounds)
-
-        currentRect = rect
-        lastDragPoint = pt
-        updateScrimAndBorder(selection: rect)
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard isDragging else { return }
         defer {
             dragOrigin = nil
             currentRect = nil
+            isDragging = false
             isSpaceRepositioning = false
         }
-        guard let rect = currentRect else {
-            onCancel?()
-            return
+
+        switch mode {
+        case .rectangle:
+            guard let rect = currentRect else {
+                onCancel?()
+                return
+            }
+            let pxRect = geometry.displayPixelRect(fromLocalFlippedRect: rect)
+            guard pxRect.rect.width >= 4, pxRect.rect.height >= 4 else {
+                onCancel?()
+                return
+            }
+            onSelect?(.rectangle(display: geometry, localRect: rect))
+
+        case .freeform:
+            let pts = freeformPoints
+            freeformPoints.removeAll()
+            guard pts.count >= 3 else {
+                onCancel?()
+                return
+            }
+            onSelect?(.freeform(display: geometry, localPoints: pts))
+
+        case .window, .fullScreen:
+            break
         }
-        let pxRect = geometry.displayPixelRect(fromLocalFlippedRect: rect)
-        // Accidental clicks (< 4 px) cancel cleanly.
-        guard pxRect.rect.width >= 4, pxRect.rect.height >= 4 else {
-            onCancel?()
-            return
-        }
-        onSelectionComplete?(geometry, rect)
     }
 
-    private func updateScrimAndBorder(selection: CGRect?) {
+    private func updateModeVisuals() {
+        hideBadge()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        freeformLayer.path = nil
+        CATransaction.commit()
+
+        switch mode {
+        case .rectangle, .freeform:
+            updateScrimAndBorder(selectionRect: nil, accentBorder: false)
+        case .window:
+            updateWindowHoverAtCurrentMouse()
+        case .fullScreen:
+            let mouseAK = AppKitGlobalPoint(NSEvent.mouseLocation)
+            let onThisDisplay = geometry.appKitFrame.rect.contains(mouseAK.cgPoint)
+            updateFullScreenHover(active: onThisDisplay)
+        }
+    }
+
+    private func updateWindowHoverAtCurrentMouse() {
+        let mouseAK = AppKitGlobalPoint(NSEvent.mouseLocation)
+        guard geometry.appKitFrame.rect.contains(mouseAK.cgPoint) else {
+            hoveredWindow = nil
+            updateScrimAndBorder(selectionRect: nil, accentBorder: false)
+            hideBadge()
+            return
+        }
+        let cgPt = layout.cgGlobal(from: mouseAK)
+        let localPt = CGPoint(
+            x: cgPt.x - geometry.cgBounds.rect.minX,
+            y: cgPt.y - geometry.cgBounds.rect.minY
+        )
+        updateWindowHover(atLocalPoint: localPt)
+    }
+
+    private func updateWindowHover(atLocalPoint localPt: CGPoint) {
+        let cgPt = CGGlobalPoint(
+            x: geometry.cgBounds.rect.minX + localPt.x,
+            y: geometry.cgBounds.rect.minY + localPt.y
+        )
+        guard let hit = WindowHitTester.hitTest(at: cgPt, in: windowsFrontToBack) else {
+            hoveredWindow = nil
+            updateScrimAndBorder(selectionRect: nil, accentBorder: false)
+            hideBadge()
+            return
+        }
+        hoveredWindow = hit
+        let localRect = geometry.localFlippedRect(fromCGGlobal: hit.window.cgBounds)
+        guard !localRect.isEmpty else {
+            updateScrimAndBorder(selectionRect: nil, accentBorder: false)
+            hideBadge()
+            return
+        }
+        updateScrimAndBorder(selectionRect: localRect, accentBorder: true)
+
+        let px = geometry.displayPixelRect(fromLocalFlippedRect: localRect)
+        let w = Int(px.rect.width)
+        let h = Int(px.rect.height)
+        let titlePart = hit.window.ownerName.isEmpty ? "Window" : hit.window.ownerName
+        let text: String
+        if hit.isOverlappedByHigherWindow && !windowCaptureIsolatedDefault {
+            text = "\(titlePart) (\(w)×\(h)) · Overlapped — ⌥-click for clean window"
+        } else if windowCaptureIsolatedDefault {
+            text = "\(titlePart) (\(w)×\(h)) · Isolated (⌥ for frozen)"
+        } else {
+            text = "\(titlePart) (\(w)×\(h)) · ⌥ for clean window"
+        }
+        showBadge(text: text, anchoredTo: localRect)
+    }
+
+    private func updateFullScreenHover(active: Bool) {
+        if active {
+            updateScrimAndBorder(selectionRect: bounds.insetBy(dx: 2, dy: 2), accentBorder: true)
+            showBadge(
+                text: "Click to capture display (\(geometry.pixelWidth)×\(geometry.pixelHeight))",
+                anchoredTo: CGRect(x: bounds.midX - 100, y: geometry.safeAreaTop + 62, width: 200, height: 1)
+            )
+        } else {
+            updateScrimAndBorder(selectionRect: nil, accentBorder: false)
+            hideBadge()
+        }
+    }
+
+    private func updateFreeformPath() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        let path = CGMutablePath()
+        if let first = freeformPoints.first {
+            path.move(to: first)
+            for pt in freeformPoints.dropFirst() {
+                path.addLine(to: pt)
+            }
+        }
+        freeformLayer.path = path
+
+        let scrimPath = CGMutablePath()
+        scrimPath.addRect(bounds)
+        if freeformPoints.count >= 3 {
+            let closed = path.mutableCopy()!
+            closed.closeSubpath()
+            scrimPath.addPath(closed)
+        }
+        scrimLayer.path = scrimPath
+        borderLayer.path = nil
+
+        CATransaction.commit()
+    }
+
+    private func updateScrimAndBorder(selectionRect: CGRect?, accentBorder: Bool) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
         let scrimPath = CGMutablePath()
         scrimPath.addRect(bounds)
-        if let selection, !selection.isEmpty {
-            scrimPath.addRect(selection)
+        if let selectionRect, !selectionRect.isEmpty {
+            scrimPath.addRect(selectionRect)
         }
         scrimLayer.path = scrimPath
 
-        if let selection, !selection.isEmpty, !hideScrimForAlignmentTest {
-            borderLayer.path = CGPath(rect: selection.insetBy(dx: -0.5, dy: -0.5), transform: nil)
+        if let selectionRect, !selectionRect.isEmpty, !hideScrimForAlignmentTest {
+            borderLayer.strokeColor = accentBorder
+                ? NSColor.controlAccentColor.cgColor
+                : NSColor.white.withAlphaComponent(0.96).cgColor
+            borderLayer.lineWidth = accentBorder ? 2.5 : 1.5
+            borderLayer.path = CGPath(rect: selectionRect.insetBy(dx: -0.5, dy: -0.5), transform: nil)
         } else {
             borderLayer.path = nil
         }
 
         CATransaction.commit()
+    }
+
+    private func showDimensionsBadge(forLocalRect rect: CGRect) {
+        let px = geometry.displayPixelRect(fromLocalFlippedRect: rect)
+        let w = Int(px.rect.width)
+        let h = Int(px.rect.height)
+        guard w > 0, h > 0 else {
+            hideBadge()
+            return
+        }
+        showBadge(text: "\(w) × \(h)", anchoredTo: rect)
+    }
+
+    private func showBadge(text: String, anchoredTo rect: CGRect) {
+        guard !hideScrimForAlignmentTest else { return }
+        badgeLabel.stringValue = text
+        badgeLabel.sizeToFit()
+
+        let padX: CGFloat = 8
+        let padY: CGFloat = 4
+        let bw = badgeLabel.frame.width + padX * 2
+        let bh = badgeLabel.frame.height + padY * 2
+
+        badgeLabel.frame = CGRect(x: padX, y: padY, width: badgeLabel.frame.width, height: badgeLabel.frame.height)
+
+        var x = rect.minX
+        var y = rect.maxY + 8
+        if y + bh > bounds.height - 12 {
+            y = max(geometry.safeAreaTop + 10, rect.minY - bh - 8)
+        }
+        x = max(12, min(bounds.width - bw - 12, x))
+        badgeContainer.frame = CGRect(x: x.rounded(), y: y.rounded(), width: bw.rounded(), height: bh.rounded())
+        badgeContainer.isHidden = false
+    }
+
+    private func hideBadge() {
+        badgeContainer.isHidden = true
     }
 }
 
@@ -277,15 +644,19 @@ private nonisolated final class OverlayWatchdog: @unchecked Sendable {
 }
 
 enum OverlayOutcome {
-    case captured(image: CGImage, scaleFactor: CGFloat, displayGeometry: DisplayGeometry, localRect: CGRect)
+    case captured(image: CGImage, scaleFactor: CGFloat, mode: CaptureMode, displayGeometry: DisplayGeometry)
+    case requestedIsolatedWindow(candidate: WindowCandidate, fallbackImage: CGImage, scaleFactor: CGFloat, displayGeometry: DisplayGeometry)
     case cancelled
 }
 
 /// Manages one borderless overlay panel per display for a frozen-screen capture session.
 final class OverlayController {
     private var panels: [UInt32: OverlayPanel] = [:]
+    private var views: [UInt32: OverlayCanvasView] = [:]
     private var activeSnapshot: FrozenScreenSnapshot?
+    private var pillState = OverlayModePillState(mode: .rectangle)
     private var completion: ((OverlayOutcome) -> Void)?
+    private var onModeChanged: ((CaptureMode) -> Void)?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var distributedObserver: NSObjectProtocol?
     private var idleCancelTimer: Timer?
@@ -295,7 +666,10 @@ final class OverlayController {
 
     func present(
         snapshot: FrozenScreenSnapshot,
+        initialMode: CaptureMode = .rectangle,
+        windowCaptureIsolatedDefault: Bool = false,
         hideScrimForAlignmentTest: Bool = false,
+        onModeChanged: ((CaptureMode) -> Void)? = nil,
         completion: @escaping (OverlayOutcome) -> Void
     ) {
         dismiss(outcome: nil)
@@ -303,6 +677,8 @@ final class OverlayController {
         let showStart = CFAbsoluteTimeGetCurrent()
         self.activeSnapshot = snapshot
         self.completion = completion
+        self.onModeChanged = onModeChanged
+        self.pillState = OverlayModePillState(mode: initialMode)
 
         let mouseLocation = AppKitGlobalPoint(NSEvent.mouseLocation)
         let cursorDisplayID = snapshot.layout.displayContaining(appKitPoint: mouseLocation)?.displayID
@@ -316,10 +692,19 @@ final class OverlayController {
             let view = OverlayCanvasView(
                 frame: CGRect(origin: .zero, size: display.appKitFrame.rect.size),
                 frozenFrame: frozenFrame,
+                layout: snapshot.layout,
+                windowsFrontToBack: snapshot.windowsFrontToBack,
+                initialMode: initialMode,
+                windowCaptureIsolatedDefault: windowCaptureIsolatedDefault,
+                showModePill: display.displayID == cursorDisplayID,
+                pillState: pillState,
                 hideScrimForAlignmentTest: hideScrimForAlignmentTest
             )
-            view.onSelectionComplete = { [weak self] geom, localRect in
-                self?.finishSelection(geometry: geom, localRect: localRect)
+            view.onSelect = { [weak self] result in
+                self?.handleSelection(result)
+            }
+            view.onModeChangeRequested = { [weak self] newMode in
+                self?.switchMode(to: newMode)
             }
             view.onCancel = { [weak self] in
                 self?.dismiss(outcome: .cancelled)
@@ -328,12 +713,15 @@ final class OverlayController {
             panel.contentView = view
             panel.orderFrontRegardless()
             panels[display.displayID] = panel
+            views[display.displayID] = view
         }
 
         if let cursorDisplayID, let keyPanel = panels[cursorDisplayID] {
             keyPanel.makeKey()
             keyPanel.makeFirstResponder(keyPanel.contentView)
-            keyPanel.invalidateCursorRects(for: keyPanel.contentView!)
+            if let cv = keyPanel.contentView {
+                keyPanel.invalidateCursorRects(for: cv)
+            }
         }
 
         installSafetyObservers()
@@ -343,12 +731,21 @@ final class OverlayController {
         fputs(String(format: "[SnippingTool] Overlay presented (%d panel(s)) in %.1f ms\n", panels.count, showMs), stderr)
     }
 
+    private func switchMode(to newMode: CaptureMode) {
+        pillState.mode = newMode
+        for view in views.values {
+            view.setMode(newMode)
+        }
+        onModeChanged?(newMode)
+    }
+
     func dismiss(outcome: OverlayOutcome? = .cancelled) {
         watchdog.stop()
         removeSafetyObservers()
 
         let panelsToClose = Array(panels.values)
         panels.removeAll()
+        views.removeAll()
         for panel in panelsToClose {
             panel.orderOut(nil)
             panel.contentView = nil
@@ -357,6 +754,7 @@ final class OverlayController {
 
         // Release full-display frozen buffers immediately.
         activeSnapshot = nil
+        onModeChanged = nil
 
         if let outcome, let cb = completion {
             completion = nil
@@ -366,22 +764,65 @@ final class OverlayController {
         }
     }
 
-    private func finishSelection(geometry: DisplayGeometry, localRect: CGRect) {
-        guard let frozenFrame = activeSnapshot?.framesByDisplayID[geometry.displayID] else {
-            dismiss(outcome: .cancelled)
-            return
+    private func handleSelection(_ result: OverlaySelectionResult) {
+        switch result {
+        case .rectangle(let geometry, let localRect):
+            guard let frozenFrame = activeSnapshot?.framesByDisplayID[geometry.displayID] else {
+                dismiss(outcome: .cancelled)
+                return
+            }
+            let pixelRect = geometry.displayPixelRect(fromLocalFlippedRect: localRect)
+            guard let cropped = ImageEncoder.cropAndConvertToSRGB(frozenFrame.image, pixelRect: pixelRect) else {
+                dismiss(outcome: .cancelled)
+                return
+            }
+            dismiss(outcome: .captured(image: cropped, scaleFactor: geometry.scaleFactor, mode: .rectangle, displayGeometry: geometry))
+
+        case .freeform(let geometry, let localPoints):
+            guard let frozenFrame = activeSnapshot?.framesByDisplayID[geometry.displayID] else {
+                dismiss(outcome: .cancelled)
+                return
+            }
+            guard let clipped = FreeformMask.extractFreeformSnip(
+                from: frozenFrame.image,
+                localFlippedPoints: localPoints,
+                display: geometry
+            ) else {
+                dismiss(outcome: .cancelled)
+                return
+            }
+            dismiss(outcome: .captured(image: clipped, scaleFactor: geometry.scaleFactor, mode: .freeform, displayGeometry: geometry))
+
+        case .window(let geometry, let candidate, let requestIsolated):
+            guard let frozenFrame = activeSnapshot?.framesByDisplayID[geometry.displayID] else {
+                dismiss(outcome: .cancelled)
+                return
+            }
+            let pixelRect = geometry.displayPixelRect(fromCGGlobal: candidate.cgBounds)
+            guard let frozenCrop = ImageEncoder.cropAndConvertToSRGB(frozenFrame.image, pixelRect: pixelRect) else {
+                dismiss(outcome: .cancelled)
+                return
+            }
+            if requestIsolated {
+                dismiss(outcome: .requestedIsolatedWindow(
+                    candidate: candidate,
+                    fallbackImage: frozenCrop,
+                    scaleFactor: geometry.scaleFactor,
+                    displayGeometry: geometry
+                ))
+            } else {
+                dismiss(outcome: .captured(image: frozenCrop, scaleFactor: geometry.scaleFactor, mode: .window, displayGeometry: geometry))
+            }
+
+        case .fullScreen(let geometry):
+            guard let frozenFrame = activeSnapshot?.framesByDisplayID[geometry.displayID],
+                  let srgb = ImageEncoder.convertToSRGB(frozenFrame.image)
+            else {
+                dismiss(outcome: .cancelled)
+                return
+            }
+            dismiss(outcome: .captured(image: srgb, scaleFactor: geometry.scaleFactor, mode: .fullScreen, displayGeometry: geometry))
         }
-        let pixelRect = geometry.displayPixelRect(fromLocalFlippedRect: localRect)
-        guard let croppedSRGB = ImageEncoder.cropAndConvertToSRGB(frozenFrame.image, pixelRect: pixelRect) else {
-            dismiss(outcome: .cancelled)
-            return
-        }
-        dismiss(outcome: .captured(
-            image: croppedSRGB,
-            scaleFactor: geometry.scaleFactor,
-            displayGeometry: geometry,
-            localRect: localRect
-        ))
     }
 
     private func installSafetyObservers() {
@@ -420,7 +861,6 @@ final class OverlayController {
             }
         }
 
-        // Auto-cancel if left idle for 5 minutes.
         let timer = Timer(timeInterval: 300, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 self?.dismiss(outcome: .cancelled)

@@ -4,15 +4,6 @@ import Foundation
 @preconcurrency import ScreenCaptureKit
 import SnipCore
 
-struct WindowSnapshotInfo: Sendable {
-    let windowID: CGWindowID
-    let ownerPID: pid_t
-    let ownerName: String
-    let title: String
-    let layer: Int
-    let cgBounds: CGGlobalRect
-}
-
 struct FrozenDisplayFrame: Sendable {
     let geometry: DisplayGeometry
     let image: CGImage
@@ -22,7 +13,7 @@ struct FrozenDisplayFrame: Sendable {
 struct FrozenScreenSnapshot: Sendable {
     let layout: DisplaySpaceLayout
     let framesByDisplayID: [UInt32: FrozenDisplayFrame]
-    let windowsFrontToBack: [WindowSnapshotInfo]
+    let windowsFrontToBack: [WindowCandidate]
     let captureDurationMs: Double
 }
 
@@ -30,6 +21,7 @@ enum CaptureEngineError: Error, LocalizedError {
     case permissionDenied
     case noDisplaysFound
     case missingSDRImage(displayID: UInt32)
+    case windowNotFound(windowID: CGWindowID)
 
     var errorDescription: String? {
         switch self {
@@ -39,6 +31,8 @@ enum CaptureEngineError: Error, LocalizedError {
             return "No active displays were found."
         case .missingSDRImage(let id):
             return "ScreenCaptureKit returned no SDR image for display \(id)."
+        case .windowNotFound(let id):
+            return "Window \(id) is no longer available for isolated capture."
         }
     }
 }
@@ -50,12 +44,15 @@ private nonisolated struct SendableFilter: @unchecked Sendable {
 }
 
 /// Nonisolated ScreenCaptureKit helper so `SCScreenshotOutput` (non-Sendable) never crosses actors.
-private nonisolated func captureDisplaySDRImage(
+private nonisolated func captureSDRImage(
     _ box: SendableFilter,
-    displayID: UInt32
+    ignoreShadows: Bool = false,
+    includeChildWindows: Bool = true
 ) async throws -> CGImage {
     let config = SCScreenshotConfiguration()
     config.showsCursor = false
+    config.ignoreShadows = ignoreShadows
+    config.includeChildWindows = includeChildWindows
     config.dynamicRange = .sdr
     config.displayIntent = .local
     let output = try await SCScreenshotManager.captureScreenshot(
@@ -63,13 +60,14 @@ private nonisolated func captureDisplaySDRImage(
         configuration: config
     )
     guard let image = output.sdrImage else {
-        throw CaptureEngineError.missingSDRImage(displayID: displayID)
+        throw CaptureEngineError.missingSDRImage(displayID: 0)
     }
     return image
 }
 
 final class CaptureEngine {
     private var cachedDisplaysByID: [CGDirectDisplayID: SCDisplay] = [:]
+    private var cachedWindowsByID: [CGWindowID: SCWindow] = [:]
     private var cachedOwnApplication: SCRunningApplication?
     private var screenObserver: NSObjectProtocol?
     private var didWarmUp = false
@@ -120,7 +118,7 @@ final class CaptureEngine {
             )
         )
         do {
-            _ = try await captureDisplaySDRImage(filterBox, displayID: firstDisplay.displayID)
+            _ = try await captureSDRImage(filterBox)
             didWarmUp = true
             let ms = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
             fputs(String(format: "[SnippingTool] Warmup capture completed in %.1f ms\n", ms), stderr)
@@ -133,16 +131,54 @@ final class CaptureEngine {
         guard hasScreenRecordingPermission else { return }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            var map: [CGDirectDisplayID: SCDisplay] = [:]
+            var displayMap: [CGDirectDisplayID: SCDisplay] = [:]
             for display in content.displays {
-                map[display.displayID] = display
+                displayMap[display.displayID] = display
             }
-            cachedDisplaysByID = map
+            cachedDisplaysByID = displayMap
+
+            var windowMap: [CGWindowID: SCWindow] = [:]
+            for window in content.windows {
+                windowMap[window.windowID] = window
+            }
+            cachedWindowsByID = windowMap
+
             let myPID = ProcessInfo.processInfo.processIdentifier
             cachedOwnApplication = content.applications.first { $0.processID == myPID }
         } catch {
             fputs("[SnippingTool] Failed to refresh SCShareableContent cache: \(error)\n", stderr)
         }
+    }
+
+    /// Pre-fetches fresh `SCWindow` entries when entering Window mode so `⌥`-click is ready immediately.
+    func refreshWindowsForIsolatedCapture() async {
+        guard hasScreenRecordingPermission else { return }
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+            var windowMap: [CGWindowID: SCWindow] = [:]
+            for window in content.windows {
+                windowMap[window.windowID] = window
+            }
+            cachedWindowsByID = windowMap
+        } catch {
+            fputs("[SnippingTool] Failed to refresh SCWindow list: \(error)\n", stderr)
+        }
+    }
+
+    /// Captures a single window independently (transparent rounded corners, no shadows, no occluding windows).
+    func captureIsolatedWindow(windowID: CGWindowID) async throws -> CGImage {
+        if cachedWindowsByID[windowID] == nil {
+            await refreshWindowsForIsolatedCapture()
+        }
+        guard let scWindow = cachedWindowsByID[windowID] else {
+            throw CaptureEngineError.windowNotFound(windowID: windowID)
+        }
+        let filterBox = SendableFilter(filter: SCContentFilter(desktopIndependentWindow: scWindow))
+        let raw = try await captureSDRImage(filterBox, ignoreShadows: true, includeChildWindows: true)
+        guard let srgb = ImageEncoder.convertToSRGB(raw) else {
+            throw CaptureEngineError.missingSDRImage(displayID: 0)
+        }
+        return srgb
     }
 
     func currentDisplayLayout() -> DisplaySpaceLayout? {
@@ -166,6 +202,42 @@ final class CaptureEngine {
             geometries.append(geom)
         }
         return DisplaySpaceLayout(primaryDisplayHeight: primaryHeight, displays: geometries)
+    }
+
+    /// Captures the single display currently containing the mouse cursor (used when Full Screen mode is preselected).
+    func captureCursorDisplay(excludingOwnApp: Bool = true) async throws -> (image: CGImage, geometry: DisplayGeometry) {
+        guard hasScreenRecordingPermission else {
+            throw CaptureEngineError.permissionDenied
+        }
+        if cachedDisplaysByID.isEmpty || (excludingOwnApp && cachedOwnApplication == nil) {
+            await refreshCache()
+        }
+        guard let layout = currentDisplayLayout(), !layout.displays.isEmpty else {
+            throw CaptureEngineError.noDisplaysFound
+        }
+
+        let mouse = AppKitGlobalPoint(NSEvent.mouseLocation)
+        let targetGeom = layout.displayContaining(appKitPoint: mouse) ?? layout.displays[0]
+        if cachedDisplaysByID[targetGeom.displayID] == nil {
+            await refreshCache()
+        }
+        guard let scDisplay = cachedDisplaysByID[targetGeom.displayID] else {
+            throw CaptureEngineError.noDisplaysFound
+        }
+
+        let excludedApps = (excludingOwnApp ? cachedOwnApplication.map { [$0] } : nil) ?? []
+        let filterBox = SendableFilter(
+            filter: SCContentFilter(
+                display: scDisplay,
+                excludingApplications: excludedApps,
+                exceptingWindows: []
+            )
+        )
+        let raw = try await captureSDRImage(filterBox)
+        guard let srgb = ImageEncoder.convertToSRGB(raw) else {
+            throw CaptureEngineError.missingSDRImage(displayID: targetGeom.displayID)
+        }
+        return (srgb, targetGeom)
     }
 
     /// Captures all connected displays concurrently at full Retina pixel resolution.
@@ -223,7 +295,7 @@ final class CaptureEngine {
         ) { group in
             for (geom, filterBox) in pairs {
                 group.addTask {
-                    let image = try await captureDisplaySDRImage(filterBox, displayID: geom.displayID)
+                    let image = try await captureSDRImage(filterBox)
                     let csName = (image.colorSpace?.name as String?) ?? "unknown"
                     let frame = FrozenDisplayFrame(
                         geometry: geom,
@@ -277,7 +349,7 @@ final class CaptureEngine {
     }
 
     /// Synchronous front-to-back window list via CGWindowListCopyWindowInfo.
-    func snapshotOnScreenWindows(excludingOwnPID: Bool) -> [WindowSnapshotInfo] {
+    func snapshotOnScreenWindows(excludingOwnPID: Bool) -> [WindowCandidate] {
         guard let rawList = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID
@@ -287,7 +359,7 @@ final class CaptureEngine {
 
         let myPID = ProcessInfo.processInfo.processIdentifier
         let popupMenuLayer = Int(CGWindowLevelForKey(.popUpMenuWindow))
-        var result: [WindowSnapshotInfo] = []
+        var result: [WindowCandidate] = []
 
         for entry in rawList {
             guard let windowID = entry[kCGWindowNumber as String] as? CGWindowID,
@@ -310,7 +382,7 @@ final class CaptureEngine {
             if Self.excludedSystemOwners.contains(ownerName) { continue }
             let title = (entry[kCGWindowName as String] as? String) ?? ""
 
-            result.append(WindowSnapshotInfo(
+            result.append(WindowCandidate(
                 windowID: windowID,
                 ownerPID: pid,
                 ownerName: ownerName,
