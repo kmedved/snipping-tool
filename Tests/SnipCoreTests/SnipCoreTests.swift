@@ -251,3 +251,155 @@ struct FreeformAndWindowTests {
         #expect(hitRight?.isOverlappedByHigherWindow == false)
     }
 }
+
+@Suite("SnipCore Renderer & Annotations")
+struct RendererAndAnnotationTests {
+    private func makeSolidImage(width: Int, height: Int, color: SRGBColor) -> CGImage {
+        let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: ImageEncoder.sRGBColorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        ctx.setFillColor(color.cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        return ctx.makeImage()!
+    }
+
+    private func pixelRGB(in image: CGImage, x: Int, y: Int) throws -> (UInt8, UInt8, UInt8, UInt8) {
+        let bytes = try #require(ImageEncoder.rgba8Bytes(for: image))
+        let idx = (y * image.width + x) * 4
+        return (bytes[idx], bytes[idx + 1], bytes[idx + 2], bytes[idx + 3])
+    }
+
+    @Test("Golden test: overlapping highlighter strokes match single stroke (Multiply on light & Screen on dark)")
+    func highlighterOverlapConsistency() throws {
+        // 1. Light mode (white background)
+        let lightBg = makeSolidImage(width: 120, height: 120, color: .white)
+        #expect(StrokeGeometry.recommendHighlighterBlendMode(in: lightBg, around: CGPoint(x: 60, y: 60)) == .multiplyOnLight)
+
+        let h1 = Annotation.highlighter(
+            id: UUID(),
+            points: [CGPoint(x: 10, y: 60), CGPoint(x: 110, y: 60)],
+            color: .yellow,
+            lineWidthPx: 24,
+            blendMode: .multiplyOnLight
+        )
+        let h2 = Annotation.highlighter(
+            id: UUID(),
+            points: [CGPoint(x: 60, y: 10), CGPoint(x: 60, y: 110)],
+            color: .yellow,
+            lineWidthPx: 24,
+            blendMode: .multiplyOnLight
+        )
+        let lightDoc = SnipDocument(baseImage: lightBg, scaleFactor: 1.0, captureMode: .rectangle, annotations: [h1, h2])
+        let lightRendered = try #require(lightDoc.renderedImage())
+        let singleLight = try pixelRGB(in: lightRendered, x: 25, y: 60)
+        let overlapLight = try pixelRGB(in: lightRendered, x: 60, y: 60)
+        #expect(singleLight == overlapLight)
+
+        // 2. Dark mode (#1E1E1E background)
+        let darkBg = makeSolidImage(width: 120, height: 120, color: SRGBColor(r: 30.0 / 255.0, g: 30.0 / 255.0, b: 30.0 / 255.0))
+        #expect(StrokeGeometry.recommendHighlighterBlendMode(in: darkBg, around: CGPoint(x: 60, y: 60)) == .screenOnDark)
+
+        let dh1 = Annotation.highlighter(
+            id: UUID(),
+            points: [CGPoint(x: 10, y: 60), CGPoint(x: 110, y: 60)],
+            color: .yellow,
+            lineWidthPx: 24,
+            blendMode: .screenOnDark
+        )
+        let dh2 = Annotation.highlighter(
+            id: UUID(),
+            points: [CGPoint(x: 60, y: 10), CGPoint(x: 60, y: 110)],
+            color: .yellow,
+            lineWidthPx: 24,
+            blendMode: .screenOnDark
+        )
+        let darkDoc = SnipDocument(baseImage: darkBg, scaleFactor: 1.0, captureMode: .rectangle, annotations: [dh1, dh2])
+        let darkRendered = try #require(darkDoc.renderedImage())
+        let singleDark = try pixelRGB(in: darkRendered, x: 25, y: 60)
+        let overlapDark = try pixelRGB(in: darkRendered, x: 60, y: 60)
+        #expect(singleDark == overlapDark)
+        // Screen-blended dark highlight must brighten the dark band noticeably
+        #expect(Int(singleDark.0) > 80)
+    }
+
+    @Test("Solid redaction completely obscures base image and prior annotations")
+    func redactionOpaqueGuarantee() throws {
+        let base = try #require(ImageEncoder.makeTestPatternImage(width: 100, height: 100))
+        let pen = Annotation.pen(
+            id: UUID(),
+            points: [CGPoint(x: 20, y: 20), CGPoint(x: 80, y: 80)],
+            color: .white,
+            lineWidthPx: 12
+        )
+        let redact = Annotation.redact(
+            id: UUID(),
+            rect: CGRect(x: 30, y: 30, width: 40, height: 40),
+            color: .black
+        )
+        let doc = SnipDocument(baseImage: base, scaleFactor: 1.0, captureMode: .rectangle, annotations: [pen, redact])
+        let rendered = try #require(doc.renderedImage())
+        let center = try pixelRGB(in: rendered, x: 50, y: 50)
+        #expect(center == (0, 0, 0, 255))
+    }
+
+    @Test("Non-destructive crop translates annotations without modifying model coordinates")
+    func nonDestructiveCropTranslatesAnnotations() throws {
+        let base = makeSolidImage(width: 200, height: 200, color: .white)
+        let redact = Annotation.redact(id: UUID(), rect: CGRect(x: 110, y: 120, width: 30, height: 20), color: .black)
+        let doc = SnipDocument(
+            baseImage: base,
+            scaleFactor: 1.0,
+            captureMode: .rectangle,
+            annotations: [redact],
+            cropRect: SnipPixelRect(x: 100, y: 100, width: 60, height: 60)
+        )
+        let rendered = try #require(doc.renderedImage())
+        #expect(rendered.width == 60)
+        #expect(rendered.height == 60)
+        // Redaction at (110..140, 120..140) lands at (10..40, 20..40) in cropped output.
+        #expect(try pixelRGB(in: rendered, x: 25, y: 30) == (0, 0, 0, 255))
+        #expect(try pixelRGB(in: rendered, x: 5, y: 5) == (255, 255, 255, 255))
+    }
+
+    @Test("Swept-segment eraser hit-testing, resize handles, and RDP simplification")
+    func hitTestingAndSimplification() {
+        let stroke = Annotation.pen(
+            id: UUID(),
+            points: [CGPoint(x: 10, y: 50), CGPoint(x: 100, y: 50)],
+            color: .red,
+            lineWidthPx: 4
+        )
+        // Fast vertical swipe straight across horizontal stroke hits even though endpoints are far away
+        #expect(stroke.intersectsSegment(from: CGPoint(x: 50, y: 0), to: CGPoint(x: 50, y: 100), radiusPx: 2) == true)
+        #expect(stroke.intersectsSegment(from: CGPoint(x: 50, y: 0), to: CGPoint(x: 50, y: 30), radiusPx: 2) == false)
+
+        // Resize handle moves arrow end cleanly
+        let arrow = Annotation.shape(
+            id: UUID(),
+            kind: .arrow,
+            start: CGPoint(x: 10, y: 10),
+            end: CGPoint(x: 50, y: 50),
+            color: .red,
+            lineWidthPx: 4,
+            filled: false
+        )
+        let resized = arrow.updatingHandle(.end, to: CGPoint(x: 120, y: 80))
+        if case .shape(_, _, let s, let e, _, _, _) = resized {
+            #expect(s == CGPoint(x: 10, y: 10))
+            #expect(e == CGPoint(x: 120, y: 80))
+        } else {
+            Issue.record("Expected shape after resize")
+        }
+
+        // RDP collapses nearly collinear points
+        let dense = (0...20).map { CGPoint(x: CGFloat($0) * 5, y: 10 + (Double($0 % 2) * 0.1)) }
+        let simplified = StrokeGeometry.simplifyRDP(dense, epsilon: 0.5)
+        #expect(simplified.count == 2)
+    }
+}

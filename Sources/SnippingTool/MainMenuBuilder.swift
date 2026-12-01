@@ -7,6 +7,10 @@ enum MainMenuBuilder {
         onSaveAs: Selector,
         onCopy: Selector,
         onCopy1x: Selector,
+        onZoomIn: Selector,
+        onZoomOut: Selector,
+        onZoomFit: Selector,
+        onZoomActual: Selector,
         onOpenSettings: Selector,
         target: AnyObject
     ) {
@@ -59,6 +63,20 @@ enum MainMenuBuilder {
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
+
+        // View menu (zoom controls)
+        let viewMenuItem = NSMenuItem()
+        let viewMenu = NSMenu(title: "View")
+        let zoomIn = viewMenu.addItem(withTitle: "Zoom In", action: onZoomIn, keyEquivalent: "+")
+        zoomIn.target = target
+        let zoomOut = viewMenu.addItem(withTitle: "Zoom Out", action: onZoomOut, keyEquivalent: "-")
+        zoomOut.target = target
+        let zoomFit = viewMenu.addItem(withTitle: "Fit to Window", action: onZoomFit, keyEquivalent: "0")
+        zoomFit.target = target
+        let zoom100 = viewMenu.addItem(withTitle: "Actual Size (100%)", action: onZoomActual, keyEquivalent: "1")
+        zoom100.target = target
+        viewMenuItem.submenu = viewMenu
+        mainMenu.addItem(viewMenuItem)
 
         // Window menu (required for native NSWindow tabbing)
         let windowMenuItem = NSMenuItem()

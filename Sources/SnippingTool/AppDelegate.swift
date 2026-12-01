@@ -41,6 +41,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             onSaveAs: #selector(menuSaveAs),
             onCopy: #selector(menuCopy),
             onCopy1x: #selector(menuCopy1x),
+            onZoomIn: #selector(menuZoomIn),
+            onZoomOut: #selector(menuZoomOut),
+            onZoomFit: #selector(menuZoomFit),
+            onZoomActual: #selector(menuZoomActual),
             onOpenSettings: #selector(menuOpenSettings),
             target: self
         )
@@ -325,7 +329,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func menuCopy() {
-        // If a text field is focused, let standard text copy win!
+        // When editing text or in interactive Live Text mode, let the focused responder copy text.
+        if editorController.state.activeTool == .liveText {
+            if NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil) {
+                return
+            }
+        }
         if let responder = NSApp.keyWindow?.firstResponder, responder is NSTextView {
             NSApp.sendAction(#selector(NSText.copy(_:)), to: responder, from: nil)
             return
@@ -335,6 +344,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func menuCopy1x() {
         editorController.copyCurrent(downscaleTo1x: true)
+    }
+
+    @objc private func menuZoomIn() {
+        editorController.zoomIn()
+    }
+
+    @objc private func menuZoomOut() {
+        editorController.zoomOut()
+    }
+
+    @objc private func menuZoomFit() {
+        editorController.zoomToFit()
+    }
+
+    @objc private func menuZoomActual() {
+        editorController.zoomActualSize()
     }
 
     // MARK: - Core Snip Loop
