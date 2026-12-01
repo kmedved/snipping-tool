@@ -36,6 +36,20 @@ public struct ImageDiffResult: Equatable, Sendable {
 
 public enum ImageEncoder {
     public static let sRGBColorSpace: CGColorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+    public static let maxSafeImageDimension: Int = 24_000
+    public static let maxSafeImageBytes: Int = 256 * 1024 * 1024
+
+    public static func isSafeBitmapSize(width: Int, height: Int) -> Bool {
+        guard width >= 1, height >= 1,
+              width <= maxSafeImageDimension,
+              height <= maxSafeImageDimension
+        else { return false }
+        let (bytesPerRow, ov1) = width.multipliedReportingOverflow(by: 4)
+        guard !ov1 else { return false }
+        let (totalBytes, ov2) = bytesPerRow.multipliedReportingOverflow(by: height)
+        guard !ov2 else { return false }
+        return totalBytes <= maxSafeImageBytes
+    }
 
     /// True color conversion into 8-bpc sRGB RGBA premultiplied-last bitmap.
     /// Also breaks any parent backing reference when called on a cropped image.
@@ -82,7 +96,7 @@ public enum ImageEncoder {
 
     /// Resizes an sRGB image to exact pixel dimensions with high-quality interpolation.
     public static func resize(_ image: CGImage, width targetWidth: Int, height targetHeight: Int) -> CGImage? {
-        guard targetWidth >= 1, targetHeight >= 1 else { return nil }
+        guard isSafeBitmapSize(width: targetWidth, height: targetHeight) else { return nil }
         if image.width == targetWidth && image.height == targetHeight { return image }
 
         let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
@@ -231,7 +245,7 @@ public enum ImageEncoder {
     public static func rgba8Bytes(for image: CGImage) -> [UInt8]? {
         let width = image.width
         let height = image.height
-        guard width > 0, height > 0 else { return nil }
+        guard isSafeBitmapSize(width: width, height: height) else { return nil }
 
         var bytes = [UInt8](repeating: 0, count: width * height * 4)
         let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)

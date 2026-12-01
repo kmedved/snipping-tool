@@ -130,6 +130,27 @@ public enum Annotation: Identifiable, Equatable, Sendable {
         return false
     }
 
+    /// Protected privacy masks that must never be accidentally wiped by the ink eraser or "Erase all ink".
+    public var isProtectedFromEraser: Bool {
+        switch self {
+        case .redact, .pixelate: return true
+        default: return false
+        }
+    }
+
+    /// Matches `DocumentRenderer`'s visual stacking order (lower values render underneath higher values)
+    /// so hit-testing always picks the topmost visible annotation first.
+    public var renderLayerOrder: Int {
+        switch self {
+        case .pixelate: return 0
+        case .highlighter: return 1
+        case .spotlight: return 2
+        case .pen, .shape, .text, .counter: return 3
+        case .redact: return 4
+        case .magnifier: return 5
+        }
+    }
+
     public var isHighlighter: Bool {
         if case .highlighter = self { return true }
         return false
@@ -404,8 +425,38 @@ public enum Annotation: Identifiable, Equatable, Sendable {
 }
 
 public enum TextLayoutHelper {
+    /// Resolves true San Francisco Semibold (`.SFNS-Semibold`) via CoreText's system UI font API
+    /// instead of a PostScript name lookup (which silently falls back to Helvetica on macOS).
     public static func makeFont(sizePx: CGFloat) -> CTFont {
-        CTFontCreateWithName("SFProText-Semibold" as CFString, max(8, sizePx), nil)
+        let size = max(8, sizePx)
+        guard let base = CTFontCreateUIFontForLanguage(.system, size, nil) else {
+            return CTFontCreateWithName("Helvetica-Bold" as CFString, size, nil)
+        }
+        let traits: [CFString: Any] = [
+            kCTFontWeightTrait: 0.30, // Semibold
+        ]
+        let desc = CTFontDescriptorCreateCopyWithAttributes(
+            CTFontCopyFontDescriptor(base),
+            [kCTFontTraitsAttribute: traits as CFDictionary] as CFDictionary
+        )
+        return CTFontCreateCopyWithAttributes(base, size, nil, desc)
+    }
+
+    /// Resolves true San Francisco Rounded Bold (`.AppleSystemUIFontRounded-Bold`) for step counters.
+    public static func makeRoundedBoldFont(sizePx: CGFloat) -> CTFont {
+        let size = max(8, sizePx)
+        guard let base = CTFontCreateUIFontForLanguage(.system, size, nil) else {
+            return CTFontCreateWithName("Helvetica-Bold" as CFString, size, nil)
+        }
+        let traits: [CFString: Any] = [
+            kCTFontWeightTrait: 0.40, // Bold
+            "NSCTFontUIFontDesignTrait" as CFString: "NSCTFontUIFontDesignRounded" as CFString,
+        ]
+        let desc = CTFontDescriptorCreateCopyWithAttributes(
+            CTFontCopyFontDescriptor(base),
+            [kCTFontTraitsAttribute: traits as CFDictionary] as CFDictionary
+        )
+        return CTFontCreateCopyWithAttributes(base, size, nil, desc)
     }
 
     public static func measure(text: String, fontSizePx: CGFloat) -> CGSize {
@@ -427,6 +478,14 @@ public enum TextLayoutHelper {
 }
 
 public enum StrokeGeometry {
+    /// Unified arrowhead sizing shared by `DocumentRenderer` and `EditorCanvasView`'s live preview
+    /// so Retina arrowheads match 1:1 between drag preview and committed render.
+    public static func arrowHeadLength(lineWidthPx: CGFloat, lengthPx: CGFloat, scaleFactor: CGFloat) -> CGFloat {
+        let cap = max(24, 28 * max(1, scaleFactor))
+        let desired = max(lineWidthPx * 3.6, min(cap, lengthPx * 0.35))
+        return min(desired, lengthPx * 0.72)
+    }
+
     /// Ramer–Douglas–Peucker polyline simplification (epsilon ~0.5–1.0 px on commit).
     public static func simplifyRDP(_ points: [CGPoint], epsilon: CGFloat) -> [CGPoint] {
         guard points.count > 2, epsilon > 0 else { return points }

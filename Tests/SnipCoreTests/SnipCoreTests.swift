@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreText
 import Foundation
 import SnipCore
 import Testing
@@ -525,5 +526,239 @@ struct RendererAndAnnotationTests {
         #expect(stitched.height == fullH)
         let diff = ImageEncoder.compareImages(tall, stitched, tolerance: 0)
         #expect(diff.maxChannelDelta == 0)
+    }
+
+    // MARK: - Review Regression Suite (Opus 5.5 + Sol 6.2 + Fable 5.2)
+
+    private func makeProceduralImage(
+        width: Int,
+        height: Int,
+        pixel: (Int, Int) -> (UInt8, UInt8, UInt8, UInt8)
+    ) throws -> CGImage {
+        var bytes = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height {
+            for x in 0..<width {
+                let (r, g, b, a) = pixel(x, y)
+                let i = (y * width + x) * 4
+                bytes[i] = r; bytes[i + 1] = g; bytes[i + 2] = b; bytes[i + 3] = a
+            }
+        }
+        let provider = try #require(CGDataProvider(data: Data(bytes) as CFData))
+        return try #require(CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: ImageEncoder.sRGBColorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        ))
+    }
+
+    private func texturedPixel(_ x: Int, _ y: Int) -> (UInt8, UInt8, UInt8, UInt8) {
+        (
+            UInt8((y * 3 + x) % 256),
+            UInt8(((y / 7) * 53 + x * 2) % 256),
+            UInt8(((y * 11 + x * 5) ^ 0x5A) % 256),
+            255
+        )
+    }
+
+    @Test("Fonts resolve to real San Francisco Semibold and SF Rounded Bold (never Helvetica)")
+    func systemFontsResolveProperly() {
+        let textPS = CTFontCopyPostScriptName(TextLayoutHelper.makeFont(sizePx: 20)) as String
+        #expect(textPS != "Helvetica")
+        #expect(textPS.localizedCaseInsensitiveContains("Semibold"))
+
+        let counterPS = CTFontCopyPostScriptName(TextLayoutHelper.makeRoundedBoldFont(sizePx: 20)) as String
+        #expect(counterPS != "Helvetica")
+        #expect(counterPS.localizedCaseInsensitiveContains("Rounded"))
+        #expect(counterPS.localizedCaseInsensitiveContains("Bold"))
+    }
+
+    @Test("Pixelate straddling a solid redaction never leaks hidden pixel averages")
+    func pixelateRedactionBoundaryNoLeak() throws {
+        func renderWithSecret(_ secret: UInt8) throws -> CGImage {
+            let base = try makeProceduralImage(width: 100, height: 100) { x, y in
+                (40..<60).contains(x) && (40..<60).contains(y)
+                    ? (secret, secret, secret, 255)
+                    : (128, 128, 128, 255)
+            }
+            let doc = SnipDocument(
+                baseImage: base,
+                scaleFactor: 1,
+                captureMode: .rectangle,
+                annotations: [
+                    .redact(id: UUID(), rect: CGRect(x: 40, y: 40, width: 20, height: 20), color: .black),
+                    .pixelate(id: UUID(), rect: CGRect(x: 30, y: 30, width: 40, height: 40), blockSizePx: 16),
+                ]
+            )
+            return try #require(DocumentRenderer.renderContent(doc))
+        }
+
+        let imgA = try renderWithSecret(0)
+        let imgB = try renderWithSecret(255)
+        let diff = ImageEncoder.compareImages(imgA, imgB, tolerance: 0)
+        #expect(diff.maxChannelDelta == 0)
+    }
+
+    @Test("Overlapping spotlights keep intersection bright (true union, not even-odd XOR)")
+    func spotlightOverlapUnion() throws {
+        let base = try makeProceduralImage(width: 100, height: 100) { _, _ in (200, 200, 200, 255) }
+        let doc = SnipDocument(
+            baseImage: base,
+            scaleFactor: 1,
+            captureMode: .rectangle,
+            annotations: [
+                .spotlight(id: UUID(), rect: CGRect(x: 10, y: 10, width: 50, height: 50)),
+                .spotlight(id: UUID(), rect: CGRect(x: 40, y: 40, width: 50, height: 50)),
+            ]
+        )
+        let out = try #require(DocumentRenderer.renderContent(doc))
+        let overlap = try pixelRGB(in: out, x: 50, y: 50)
+        let single = try pixelRGB(in: out, x: 20, y: 20)
+        let outside = try pixelRGB(in: out, x: 5, y: 5)
+        #expect(overlap == single)
+        #expect(overlap.0 == 200)
+        #expect(outside.0 < 150)
+    }
+
+    @Test("Magnifier near image edge stays geometrically anchored on its center pixel")
+    func magnifierNearEdgeAnchorsCenter() throws {
+        let base = try makeProceduralImage(width: 200, height: 200) { x, _ in
+            if x < 10 { return (255, 0, 0, 255) }
+            if x < 20 { return (0, 255, 0, 255) }
+            return (0, 0, 255, 255)
+        }
+        let doc = SnipDocument(
+            baseImage: base,
+            scaleFactor: 1,
+            captureMode: .rectangle,
+            annotations: [.magnifier(id: UUID(), center: CGPoint(x: 5, y: 100), radiusPx: 40, zoom: 2.0)]
+        )
+        let out = try #require(DocumentRenderer.renderContent(doc))
+        let center = try pixelRGB(in: out, x: 5, y: 100)
+        #expect(center == (255, 0, 0, 255))
+    }
+
+    @Test("ScrollStitcher handles blank whitespace bands accurately")
+    func scrollStitcherBlankBand() throws {
+        let page = try makeProceduralImage(width: 400, height: 1200) { x, y in
+            if y % 300 < 150 {
+                let v = UInt8((x * 7 + y * 13) % 200)
+                return (v, v &+ 30, v &+ 60, 255)
+            }
+            return (255, 255, 255, 255)
+        }
+        let s = ScrollStitcher()
+        s.appendFrame(try #require(page.cropping(to: CGRect(x: 0, y: 0, width: 400, height: 300))))
+        let r = s.appendFrame(try #require(page.cropping(to: CGRect(x: 0, y: 120, width: 400, height: 300))))
+        #expect(r.appendedNewRows == 120)
+    }
+
+    @Test("ScrollStitcher detects and preserves sticky footers (16px and 88px) without duplication")
+    func scrollStitcherStickyFooters() throws {
+        for footer in [16, 88] {
+            let content = try makeProceduralImage(width: 400, height: 900, pixel: texturedPixel)
+            func frame(_ offset: Int) throws -> CGImage {
+                let slice = try #require(content.cropping(to: CGRect(x: 0, y: offset, width: 400, height: 300)))
+                let cBytes = try #require(ImageEncoder.rgba8Bytes(for: slice))
+                return try makeProceduralImage(width: 400, height: 300) { x, y in
+                    if y >= 300 - footer { return (20, 120, 220, 255) }
+                    let i = (y * 400 + x) * 4
+                    return (cBytes[i], cBytes[i + 1], cBytes[i + 2], 255)
+                }
+            }
+            let s = ScrollStitcher()
+            s.appendFrame(try frame(0))
+            s.appendFrame(try frame(100))
+            s.appendFrame(try frame(200))
+            let out = try #require(s.makeStitchedImage())
+            let bytes = try #require(ImageEncoder.rgba8Bytes(for: out))
+            let footerRows = (0..<out.height).filter { row in
+                let i = (row * 400 + 5) * 4
+                return bytes[i] == 20 && bytes[i + 1] == 120 && bytes[i + 2] == 220
+            }.count
+            #expect(out.height == 500)
+            #expect(footerRows == footer)
+        }
+    }
+
+    @Test("ScrollStitcher rejects stationary flat frames, upward scroll, and zero-overlap jumps, and recovers after fast flick")
+    func scrollStitcherRobustnessAndRecovery() throws {
+        // Stationary frame with 5 changed top rows + flat bottom
+        let f1 = try makeProceduralImage(width: 300, height: 180) { _, y in y < 5 ? (200, 50, 50, 255) : (240, 240, 240, 255) }
+        let f2 = try makeProceduralImage(width: 300, height: 180) { _, y in y < 5 ? (50, 200, 50, 255) : (240, 240, 240, 255) }
+        let sFlat = ScrollStitcher()
+        sFlat.appendFrame(f1)
+        #expect(sFlat.appendFrame(f2).appendedNewRows == 0)
+
+        // Sparse ruled page: upward scroll (-7) and zero-overlap jump both rejected
+        let ruled = try makeProceduralImage(width: 400, height: 1200) { x, y in
+            if y % 60 == 0 { return (200, 200, 200, 255) }
+            if (y % 60) >= 10 && (y % 60) < 20 && x > 40 && x < 200 {
+                let id = y / 60
+                return (UInt8((id * 37 + x) % 180), UInt8((id * 71 + x * 2) % 180), UInt8((id * 19 + y) % 180), 255)
+            }
+            return (255, 255, 255, 255)
+        }
+        let sUp = ScrollStitcher()
+        sUp.appendFrame(try #require(ruled.cropping(to: CGRect(x: 0, y: 100, width: 400, height: 300))))
+        let upRes = sUp.appendFrame(try #require(ruled.cropping(to: CGRect(x: 0, y: 93, width: 400, height: 300))))
+        #expect(upRes.appendedNewRows == 0)
+        #expect(upRes.status == .scrolledUp)
+
+        let sJump = ScrollStitcher()
+        sJump.appendFrame(try #require(ruled.cropping(to: CGRect(x: 0, y: 0, width: 400, height: 300))))
+        let jumpRes = sJump.appendFrame(try #require(ruled.cropping(to: CGRect(x: 0, y: 600, width: 400, height: 300))))
+        #expect(jumpRes.appendedNewRows == 0)
+
+        // Fast flick recovery: [100, 500, 600, 700, 800] recovers cleanly once smooth scrolling resumes
+        let tall = try makeProceduralImage(width: 400, height: 3000, pixel: texturedPixel)
+        let sFlick = ScrollStitcher()
+        sFlick.appendFrame(try #require(tall.cropping(to: CGRect(x: 0, y: 0, width: 400, height: 300))))
+        let log = try [100, 500, 600, 700, 800].map { y -> Int in
+            sFlick.appendFrame(try #require(tall.cropping(to: CGRect(x: 0, y: y, width: 400, height: 300)))).appendedNewRows
+        }
+        #expect(log[0] == 100)
+        #expect(log[1] == 0)
+        #expect(log[2] > 0)
+        #expect(log[3] == 100)
+        #expect(log[4] == 100)
+
+        // Contiguous height cap (no gap when hitting maxTotalHeight)
+        let sCap = ScrollStitcher(maxTotalHeight: 350)
+        sCap.appendFrame(try #require(tall.cropping(to: CGRect(x: 0, y: 0, width: 200, height: 300))))
+        let capRes = sCap.appendFrame(try #require(tall.cropping(to: CGRect(x: 0, y: 100, width: 200, height: 300))))
+        let capOut = try #require(sCap.makeStitchedImage())
+        let expectedCap = try #require(tall.cropping(to: CGRect(x: 0, y: 0, width: 200, height: 350)))
+        #expect(capRes.appendedNewRows == 50)
+        #expect(ImageEncoder.compareImages(capOut, expectedCap, tolerance: 0).maxChannelDelta == 0)
+    }
+
+    @Test("ImageEncoder.resize rejects integer overflow and unsafe allocations cleanly")
+    func resizeRejectsOverflow() throws {
+        let tiny = makeSolidImage(width: 16, height: 16, color: .blue)
+        #expect(ImageEncoder.resize(tiny, width: Int.max / 2, height: 100) == nil)
+        #expect(ImageEncoder.resize(tiny, width: 30_000, height: 30_000) == nil)
+        #expect(ImageEncoder.resize(tiny, width: 0, height: 100) == nil)
+    }
+
+    @Test("Privacy eraser protection and render layer ordering invariants")
+    func eraserProtectionAndLayerOrder() {
+        let pen = Annotation.pen(id: UUID(), points: [.zero], color: .red, lineWidthPx: 4)
+        let pix = Annotation.pixelate(id: UUID(), rect: CGRect(x: 0, y: 0, width: 20, height: 20), blockSizePx: 12)
+        let spot = Annotation.spotlight(id: UUID(), rect: CGRect(x: 0, y: 0, width: 20, height: 20))
+        let red = Annotation.redact(id: UUID(), rect: CGRect(x: 0, y: 0, width: 20, height: 20), color: .black)
+
+        #expect(!pen.isProtectedFromEraser)
+        #expect(pix.isProtectedFromEraser)
+        #expect(red.isProtectedFromEraser)
+        #expect(pen.renderLayerOrder > spot.renderLayerOrder)
+        #expect(red.renderLayerOrder > pen.renderLayerOrder)
     }
 }

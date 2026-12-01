@@ -56,7 +56,7 @@ private final class DraggableThumbnailView: NSView, NSDraggingSource {
     private let filename: String
     private var mouseDownPoint: CGPoint?
     private var didStartDrag = false
-    private var activePromiseDelegate: PNGFilePromiseDelegate?
+    private var activePromises: [ObjectIdentifier: PNGFilePromiseDelegate] = [:]
 
     var onClick: (() -> Void)?
 
@@ -110,13 +110,13 @@ private final class DraggableThumbnailView: NSView, NSDraggingSource {
             scaleFactor: document.scaleFactor,
             suggestedFilename: filename
         )
-        activePromiseDelegate = delegate
 
         let provider = NSFilePromiseProvider(fileType: UTType.png.identifier, delegate: delegate)
         let dragItem = NSDraggingItem(pasteboardWriter: provider)
         let previewImage = NSImage(cgImage: document.baseImage, size: bounds.size)
         dragItem.setDraggingFrame(bounds, contents: previewImage)
-        beginDraggingSession(with: [dragItem], event: event, source: self)
+        let session = beginDraggingSession(with: [dragItem], event: event, source: self)
+        activePromises[ObjectIdentifier(session)] = delegate
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -129,6 +129,13 @@ private final class DraggableThumbnailView: NSView, NSDraggingSource {
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
         .copy
+    }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        let key = ObjectIdentifier(session)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+            self?.activePromises.removeValue(forKey: key)
+        }
     }
 }
 
@@ -147,6 +154,7 @@ private final class ToastPanel: NSPanel {
         hidesOnDeactivate = false
         animationBehavior = .utilityWindow
         isReleasedWhenClosed = false
+        allowsToolTipsWhenApplicationIsInactive = true
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
     }
 

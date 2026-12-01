@@ -165,6 +165,47 @@ final class SettingsStore {
         didSet { defaults.set(ocrRemoveLineBreaks, forKey: Keys.ocrRemoveLineBreaks) }
     }
 
+    var lastEditorToolRaw: String {
+        didSet { defaults.set(lastEditorToolRaw, forKey: Keys.lastEditorToolRaw) }
+    }
+
+    var lastStrokeColor: SRGBColor {
+        didSet {
+            if let data = try? JSONEncoder().encode(lastStrokeColor) {
+                defaults.set(data, forKey: Keys.lastStrokeColor)
+            }
+        }
+    }
+
+    var lastHighlighterColor: SRGBColor {
+        didSet {
+            if let data = try? JSONEncoder().encode(lastHighlighterColor) {
+                defaults.set(data, forKey: Keys.lastHighlighterColor)
+            }
+        }
+    }
+
+    var lastStrokeWidthPt: Double {
+        didSet { defaults.set(lastStrokeWidthPt, forKey: Keys.lastStrokeWidthPt) }
+    }
+
+    var lastHighlighterWidthPt: Double {
+        didSet { defaults.set(lastHighlighterWidthPt, forKey: Keys.lastHighlighterWidthPt) }
+    }
+
+    var lastTextFontSizePt: Double {
+        didSet { defaults.set(lastTextFontSizePt, forKey: Keys.lastTextFontSizePt) }
+    }
+
+    var lastShapeFilled: Bool {
+        didSet { defaults.set(lastShapeFilled, forKey: Keys.lastShapeFilled) }
+    }
+
+    var lastTextHasBackdrop: Bool {
+        didSet { defaults.set(lastTextHasBackdrop, forKey: Keys.lastTextHasBackdrop) }
+    }
+
+    var hotkeyRegistrationError: String?
     var launchAtLoginEnabled: Bool = false
     var launchAtLoginError: String?
 
@@ -182,6 +223,14 @@ final class SettingsStore {
         static let windowCaptureIsolatedDefault = "settings.windowCaptureIsolatedDefault"
         static let escCopiesAndClosesEditor = "settings.escCopiesAndClosesEditor"
         static let ocrRemoveLineBreaks = "settings.ocrRemoveLineBreaks"
+        static let lastEditorToolRaw = "settings.lastEditorToolRaw"
+        static let lastStrokeColor = "settings.lastStrokeColor"
+        static let lastHighlighterColor = "settings.lastHighlighterColor"
+        static let lastStrokeWidthPt = "settings.lastStrokeWidthPt"
+        static let lastHighlighterWidthPt = "settings.lastHighlighterWidthPt"
+        static let lastTextFontSizePt = "settings.lastTextFontSizePt"
+        static let lastShapeFilled = "settings.lastShapeFilled"
+        static let lastTextHasBackdrop = "settings.lastTextHasBackdrop"
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -221,6 +270,29 @@ final class SettingsStore {
         self.windowCaptureIsolatedDefault = defaults.object(forKey: Keys.windowCaptureIsolatedDefault) as? Bool ?? false
         self.escCopiesAndClosesEditor = defaults.object(forKey: Keys.escCopiesAndClosesEditor) as? Bool ?? false
         self.ocrRemoveLineBreaks = defaults.object(forKey: Keys.ocrRemoveLineBreaks) as? Bool ?? false
+        self.lastEditorToolRaw = defaults.string(forKey: Keys.lastEditorToolRaw) ?? "pen"
+        if let data = defaults.data(forKey: Keys.lastStrokeColor),
+           let c = try? JSONDecoder().decode(SRGBColor.self, from: data)
+        {
+            self.lastStrokeColor = c
+        } else {
+            self.lastStrokeColor = .red
+        }
+        if let data = defaults.data(forKey: Keys.lastHighlighterColor),
+           let c = try? JSONDecoder().decode(SRGBColor.self, from: data)
+        {
+            self.lastHighlighterColor = c
+        } else {
+            self.lastHighlighterColor = .yellow
+        }
+        let sw = defaults.double(forKey: Keys.lastStrokeWidthPt)
+        self.lastStrokeWidthPt = sw > 0 ? sw : 3.5
+        let hw = defaults.double(forKey: Keys.lastHighlighterWidthPt)
+        self.lastHighlighterWidthPt = hw > 0 ? hw : 18.0
+        let tf = defaults.double(forKey: Keys.lastTextFontSizePt)
+        self.lastTextFontSizePt = tf > 0 ? tf : 18.0
+        self.lastShapeFilled = defaults.object(forKey: Keys.lastShapeFilled) as? Bool ?? false
+        self.lastTextHasBackdrop = defaults.object(forKey: Keys.lastTextHasBackdrop) as? Bool ?? true
 
         refreshLaunchAtLoginStatus()
     }

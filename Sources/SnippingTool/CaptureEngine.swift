@@ -43,6 +43,47 @@ private nonisolated struct SendableFilter: @unchecked Sendable {
     let filter: SCContentFilter
 }
 
+private nonisolated final class OnceResumeBox<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Never>?
+
+    init(_ continuation: CheckedContinuation<T, Never>) {
+        self.continuation = continuation
+    }
+
+    func resumeOnce(returning value: T) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(returning: value)
+    }
+}
+
+/// Races an uncancellable ScreenCaptureKit capture against a true wall-clock deadline so
+/// the caller returns immediately on timeout without waiting for the underlying SC call.
+private nonisolated func captureSDRImageWithTimeout(
+    _ box: SendableFilter,
+    ignoreShadows: Bool = false,
+    includeChildWindows: Bool = true,
+    timeoutMs: Int
+) async -> CGImage? {
+    await withCheckedContinuation { continuation in
+        let gate = OnceResumeBox<CGImage?>(continuation)
+        Task.detached(priority: .userInitiated) {
+            let img = try? await captureSDRImage(
+                box,
+                ignoreShadows: ignoreShadows,
+                includeChildWindows: includeChildWindows
+            )
+            gate.resumeOnce(returning: img)
+        }
+        Task.detached(priority: .utility) {
+            try? await Task.sleep(for: .milliseconds(timeoutMs))
+            gate.resumeOnce(returning: nil)
+        }
+    }
+}
 /// Nonisolated ScreenCaptureKit helper so `SCScreenshotOutput` (non-Sendable) never crosses actors.
 private nonisolated func captureSDRImage(
     _ box: SendableFilter,
@@ -165,8 +206,9 @@ final class CaptureEngine {
         }
     }
 
-    /// Captures a single window independently (transparent rounded corners, no shadows, no occluding windows).
-    func captureIsolatedWindow(windowID: CGWindowID) async throws -> CGImage {
+    /// Captures a single window independently (transparent rounded corners, no shadows, no occluding windows)
+    /// with a bounded deadline so a hung window server never locks capture forever.
+    func captureIsolatedWindow(windowID: CGWindowID, timeoutMs: Int = 3000) async throws -> CGImage {
         if cachedWindowsByID[windowID] == nil {
             await refreshWindowsForIsolatedCapture()
         }
@@ -174,7 +216,14 @@ final class CaptureEngine {
             throw CaptureEngineError.windowNotFound(windowID: windowID)
         }
         let filterBox = SendableFilter(filter: SCContentFilter(desktopIndependentWindow: scWindow))
-        let raw = try await captureSDRImage(filterBox, ignoreShadows: true, includeChildWindows: true)
+        guard let raw = await captureSDRImageWithTimeout(
+            filterBox,
+            ignoreShadows: true,
+            includeChildWindows: true,
+            timeoutMs: timeoutMs
+        ) else {
+            throw CaptureEngineError.missingSDRImage(displayID: 0)
+        }
         guard let srgb = ImageEncoder.convertToSRGB(raw) else {
             throw CaptureEngineError.missingSDRImage(displayID: 0)
         }
@@ -183,7 +232,7 @@ final class CaptureEngine {
 
     /// Refines a frozen-frame window crop by masking out transparent rounded-corner wedges
     /// (`min(1, 8 * alpha_live)`) if an isolated capture returns within `timeoutMs` with matching dimensions.
-    /// Falls back cleanly to `frozenCrop` on timeout, resize, or failure.
+    /// Truly returns within `timeoutMs` even if ScreenCaptureKit stalls.
     func refineWindowCropCorners(
         windowID: CGWindowID,
         frozenCrop: CGImage,
@@ -193,18 +242,12 @@ final class CaptureEngine {
             return frozenCrop
         }
         let filterBox = SendableFilter(filter: SCContentFilter(desktopIndependentWindow: scWindow))
-        let liveImage: CGImage? = await withTaskGroup(of: CGImage?.self) { group in
-            group.addTask {
-                try? await captureSDRImage(filterBox, ignoreShadows: true, includeChildWindows: true)
-            }
-            group.addTask {
-                try? await Task.sleep(for: .milliseconds(timeoutMs))
-                return nil
-            }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
-        }
+        let liveImage = await captureSDRImageWithTimeout(
+            filterBox,
+            ignoreShadows: true,
+            includeChildWindows: true,
+            timeoutMs: timeoutMs
+        )
 
         guard let liveImage,
               let masked = WindowCornerMask.applyCornerAlphaMask(frozenRGB: frozenCrop, liveAlphaSource: liveImage)
@@ -212,6 +255,28 @@ final class CaptureEngine {
             return frozenCrop
         }
         return masked
+    }
+
+    /// Lightweight single-display capture for Scrolling Capture polling (skips window-list snapshot and log spam).
+    func captureSingleDisplay(displayID: CGDirectDisplayID, excludingOwnApp: Bool = true) async throws -> CGImage {
+        guard hasScreenRecordingPermission else {
+            throw CaptureEngineError.permissionDenied
+        }
+        if cachedDisplaysByID[displayID] == nil || (excludingOwnApp && cachedOwnApplication == nil) {
+            await refreshCache()
+        }
+        guard let scDisplay = cachedDisplaysByID[displayID] else {
+            throw CaptureEngineError.noDisplaysFound
+        }
+        let excludedApps = (excludingOwnApp ? cachedOwnApplication.map { [$0] } : nil) ?? []
+        let filterBox = SendableFilter(
+            filter: SCContentFilter(
+                display: scDisplay,
+                excludingApplications: excludedApps,
+                exceptingWindows: []
+            )
+        )
+        return try await captureSDRImage(filterBox)
     }
 
     func currentDisplayLayout() -> DisplaySpaceLayout? {
@@ -287,63 +352,59 @@ final class CaptureEngine {
             throw CaptureEngineError.noDisplaysFound
         }
 
-        let excludedApps: [SCRunningApplication]
-        if excludingOwnApp, let ownApp = cachedOwnApplication {
-            excludedApps = [ownApp]
-        } else {
-            excludedApps = []
-        }
-
         // Pair each geometry with its cached SCDisplay via displayID (never index).
+        // Refresh cache if ANY newly connected display is absent from `cachedDisplaysByID`.
+        let missingAnyDisplay = layout.displays.contains { cachedDisplaysByID[$0.displayID] == nil }
+        if missingAnyDisplay {
+            await refreshCache()
+        }
+        let effectiveExcludedApps: [SCRunningApplication] = (excludingOwnApp ? cachedOwnApplication.map { [$0] } : nil) ?? []
+
         var pairs: [(DisplayGeometry, SendableFilter)] = []
         for geom in layout.displays {
             guard let scDisplay = cachedDisplaysByID[geom.displayID] else { continue }
             let box = SendableFilter(
                 filter: SCContentFilter(
                     display: scDisplay,
-                    excludingApplications: excludedApps,
+                    excludingApplications: effectiveExcludedApps,
                     exceptingWindows: []
                 )
             )
             pairs.append((geom, box))
         }
-        if pairs.isEmpty {
-            await refreshCache()
-            for geom in layout.displays {
-                guard let scDisplay = cachedDisplaysByID[geom.displayID] else { continue }
-                let box = SendableFilter(
-                    filter: SCContentFilter(
-                        display: scDisplay,
-                        excludingApplications: excludedApps,
-                        exceptingWindows: []
-                    )
-                )
-                pairs.append((geom, box))
-            }
-        }
         guard !pairs.isEmpty else { throw CaptureEngineError.noDisplaysFound }
 
-        let framesByID: [UInt32: FrozenDisplayFrame] = try await withThrowingTaskGroup(
-            of: (UInt32, FrozenDisplayFrame).self
+        let framesByID: [UInt32: FrozenDisplayFrame] = await withTaskGroup(
+            of: (UInt32, FrozenDisplayFrame)?.self
         ) { group in
             for (geom, filterBox) in pairs {
                 group.addTask {
-                    let image = try await captureSDRImage(filterBox)
-                    let csName = (image.colorSpace?.name as String?) ?? "unknown"
-                    let frame = FrozenDisplayFrame(
-                        geometry: geom,
-                        image: image,
-                        colorSpaceName: csName
-                    )
-                    return (geom.displayID, frame)
+                    do {
+                        let image = try await captureSDRImage(filterBox)
+                        let csName = (image.colorSpace?.name as String?) ?? "unknown"
+                        let frame = FrozenDisplayFrame(
+                            geometry: geom,
+                            image: image,
+                            colorSpaceName: csName
+                        )
+                        return (geom.displayID, frame)
+                    } catch {
+                        fputs("[SnippingTool] Display \(geom.displayID) capture failed: \(error)\n", stderr)
+                        return nil
+                    }
                 }
             }
 
             var collected: [UInt32: FrozenDisplayFrame] = [:]
-            for try await (id, frame) in group {
-                collected[id] = frame
+            for await item in group {
+                if let (id, frame) = item {
+                    collected[id] = frame
+                }
             }
             return collected
+        }
+        guard !framesByID.isEmpty else {
+            throw CaptureEngineError.noDisplaysFound
         }
 
         // Snapshot front-to-back z-ordered window list right after frame capture returns.

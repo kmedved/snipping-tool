@@ -164,6 +164,7 @@ final class TextRecognitionService {
                             }
                         }
 
+                        var lineRects: [CGRect] = []
                         for nsRange in matchedRanges {
                             guard let swiftRange = Range(nsRange, in: str),
                                   let box = try? top.boundingBox(for: swiftRange)?.boundingBox
@@ -175,9 +176,22 @@ final class TextRecognitionService {
                             let y = (1.0 - box.maxY) * imgH + cropOrigin.y
                             let w = box.width * imgW
                             let h = box.height * imgH
-                            let padded = CGRect(x: x, y: y, width: w, height: h).insetBy(dx: -4, dy: -3)
+                            // Generous proportional padding (~22% of line height) so ascenders/descenders
+                            // and slight Vision substring box offsets never survive around redacted secrets.
+                            let padX = max(6.0, h * 0.20)
+                            let padY = max(5.0, h * 0.24)
+                            let padded = CGRect(x: x, y: y, width: w, height: h).insetBy(dx: -padX, dy: -padY).integral
                             if padded.width >= 4, padded.height >= 4 {
-                                rects.append(padded)
+                                lineRects.append(padded)
+                            }
+                        }
+
+                        // Merge overlapping/touching boxes on the same line for clean continuous redaction bars.
+                        for r in lineRects {
+                            if let idx = rects.firstIndex(where: { $0.insetBy(dx: -2, dy: -2).intersects(r) }) {
+                                rects[idx] = rects[idx].union(r)
+                            } else {
+                                rects.append(r)
                             }
                         }
                     }

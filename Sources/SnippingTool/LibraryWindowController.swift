@@ -170,8 +170,8 @@ final class LibraryWindowController: NSObject, NSWindowDelegate {
         loadThumbnails()
 
         if let existing = window {
-            onVisibilityChanged?(true)
             existing.makeKeyAndOrderFront(nil)
+            onVisibilityChanged?(true)
             DispatchQueue.main.async {
                 NSApp.activate(ignoringOtherApps: true)
                 existing.makeKeyAndOrderFront(nil)
@@ -222,8 +222,8 @@ final class LibraryWindowController: NSObject, NSWindowDelegate {
         win.center()
         self.window = win
 
-        onVisibilityChanged?(true)
         win.makeKeyAndOrderFront(nil)
+        onVisibilityChanged?(true)
         DispatchQueue.main.async {
             NSApp.activate(ignoringOtherApps: true)
             win.makeKeyAndOrderFront(nil)
@@ -234,8 +234,21 @@ final class LibraryWindowController: NSObject, NSWindowDelegate {
         onVisibilityChanged?(false)
     }
 
+    /// Invalidates and reloads a thumbnail when an auto-saved file is overwritten with edits/redactions.
+    func invalidateThumbnail(for url: URL) {
+        state.thumbnails.removeValue(forKey: url)
+        if isVisible {
+            loadThumbnails()
+        }
+    }
+
     private func loadThumbnails() {
         let entries = autoSaveStore.recents
+        // Evict cached thumbnails for files that are no longer in recents to keep memory bounded.
+        let activeURLs = Set(entries.map(\.fileURL))
+        for cachedURL in Array(state.thumbnails.keys) where !activeURLs.contains(cachedURL) {
+            state.thumbnails.removeValue(forKey: cachedURL)
+        }
         for entry in entries where state.thumbnails[entry.fileURL] == nil {
             let url = entry.fileURL
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in

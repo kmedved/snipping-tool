@@ -85,7 +85,7 @@ enum MainMenuBuilder {
         // View menu
         let viewMenuItem = NSMenuItem()
         let viewMenu = NSMenu(title: "View")
-        let zoomIn = viewMenu.addItem(withTitle: "Zoom In", action: onZoomIn, keyEquivalent: "+")
+        let zoomIn = viewMenu.addItem(withTitle: "Zoom In", action: onZoomIn, keyEquivalent: "=")
         zoomIn.target = target
         let zoomOut = viewMenu.addItem(withTitle: "Zoom Out", action: onZoomOut, keyEquivalent: "-")
         zoomOut.target = target

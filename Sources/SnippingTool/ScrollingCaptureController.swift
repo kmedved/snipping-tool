@@ -10,6 +10,9 @@ final class ScrollingHUDState {
     var pixelWidth: Int = 0
     var totalHeight: Int = 0
     var frameCount: Int = 0
+    var statusMessage: String = "Scroll down smoothly in the framed area"
+    var isWarning: Bool = false
+    var reachedLimit: Bool = false
 }
 
 private struct ScrollingControlHUDView: View {
@@ -19,17 +22,17 @@ private struct ScrollingControlHUDView: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: "arrow.up.arrow.down.circle.fill")
+            Image(systemName: state.isWarning ? "exclamationmark.triangle.fill" : "arrow.up.arrow.down.circle.fill")
                 .font(.system(size: 16))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(state.isWarning ? Color.orange : Color.accentColor)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text("Scrolling Capture · \(state.pixelWidth) × \(state.totalHeight) px")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(.white)
-                Text("Scroll down smoothly in the framed area (\(state.frameCount) stitched)")
+                Text(state.statusMessage)
                     .font(.system(size: 10.5))
-                    .foregroundStyle(.white.opacity(0.75))
+                    .foregroundStyle(state.isWarning ? Color.orange.opacity(0.95) : .white.opacity(0.75))
             }
 
             Button("Done", action: onDone)
@@ -90,6 +93,7 @@ private final class NonActivatingScrollHUDPanel: NSPanel {
         hidesOnDeactivate = false
         animationBehavior = .none
         isReleasedWhenClosed = false
+        allowsToolTipsWhenApplicationIsInactive = true
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
     }
 
@@ -97,16 +101,43 @@ private final class NonActivatingScrollHUDPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+/// Thread-safe background worker owning `ScrollStitcher` so cropping and overlap matching never
+/// block the main actor during interactive scrolling.
+private actor ScrollStitchWorker {
+    private let stitcher: ScrollStitcher
+
+    init() {
+        self.stitcher = ScrollStitcher()
+    }
+
+    func appendInitial(_ image: CGImage) -> (result: ScrollStitcher.AppendResult, frameCount: Int) {
+        let res = stitcher.appendFrame(image)
+        return (res, stitcher.stitchedFrameCount)
+    }
+
+    func cropAndAppend(fullDisplayImage: CGImage, pixelRect: DisplayPixelRect) -> (result: ScrollStitcher.AppendResult, frameCount: Int)? {
+        guard let cropped = ImageEncoder.cropAndConvertToSRGB(fullDisplayImage, pixelRect: pixelRect) else {
+            return nil
+        }
+        let res = stitcher.appendFrame(cropped)
+        return (res, stitcher.stitchedFrameCount)
+    }
+
+    func finishImage() -> CGImage? {
+        stitcher.makeStitchedImage()
+    }
+}
+
 /// Manual Scrolling Capture controller: frames the chosen screen region with a click-through border
 /// so the user scrolls freely (zero Accessibility permissions needed) while ScreenCaptureKit samples
-/// and stitches overlapping vertical strips via `SnipCore.ScrollStitcher`.
+/// ONLY the target display and stitches overlapping vertical strips off the main actor.
 final class ScrollingCaptureController {
     private let captureEngine: CaptureEngine
     private let hudState = ScrollingHUDState()
     private var framePanel: NSPanel?
     private var hudPanel: NonActivatingScrollHUDPanel?
     private var pollTask: Task<Void, Never>?
-    private var stitcher: ScrollStitcher?
+    private var worker: ScrollStitchWorker?
     private var targetDisplay: DisplayGeometry?
     private var onComplete: ((CGImage?, DisplayGeometry?) -> Void)?
 
@@ -127,12 +158,15 @@ final class ScrollingCaptureController {
         self.targetDisplay = display
         self.onComplete = onComplete
 
-        let stitcher = ScrollStitcher()
-        let first = stitcher.appendFrame(initialCrop)
-        self.stitcher = stitcher
+        let newWorker = ScrollStitchWorker()
+        self.worker = newWorker
+
         hudState.pixelWidth = initialCrop.width
-        hudState.totalHeight = first.totalHeight
-        hudState.frameCount = stitcher.stitchedFrameCount
+        hudState.totalHeight = initialCrop.height
+        hudState.frameCount = 1
+        hudState.statusMessage = "Scroll down smoothly in the framed area (1 stitched)"
+        hudState.isWarning = false
+        hudState.reachedLimit = false
 
         // Convert local flipped rect on `display` to AppKitGlobal coordinates for framing.
         let appKitRect = CGRect(
@@ -148,18 +182,50 @@ final class ScrollingCaptureController {
         let displayID = display.displayID
 
         pollTask = Task { @MainActor [weak self] in
+            let initOutcome = await newWorker.appendInitial(initialCrop)
+            guard let self, !Task.isCancelled else { return }
+            self.hudState.totalHeight = initOutcome.result.totalHeight
+            self.hudState.frameCount = initOutcome.frameCount
+
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(160))
-                guard let self, !Task.isCancelled else { return }
+                try? await Task.sleep(for: .milliseconds(150))
+                guard !Task.isCancelled else { return }
                 do {
-                    let snapshot = try await self.captureEngine.captureAllDisplays(excludingOwnApp: true)
-                    guard let frozen = snapshot.framesByDisplayID[displayID],
-                          let cropped = ImageEncoder.cropAndConvertToSRGB(frozen.image, pixelRect: pixelRect)
-                    else { continue }
-                    let res = self.stitcher?.appendFrame(cropped)
-                    if let res, res.appendedNewRows > 0 {
-                        self.hudState.totalHeight = res.totalHeight
-                        self.hudState.frameCount = self.stitcher?.stitchedFrameCount ?? 1
+                    let singleFrame = try await self.captureEngine.captureSingleDisplay(
+                        displayID: displayID,
+                        excludingOwnApp: true
+                    )
+                    guard !Task.isCancelled else { return }
+                    guard let outcome = await newWorker.cropAndAppend(
+                        fullDisplayImage: singleFrame,
+                        pixelRect: pixelRect
+                    ) else { continue }
+                    guard !Task.isCancelled else { return }
+
+                    let res = outcome.result
+                    self.hudState.totalHeight = res.totalHeight
+                    self.hudState.frameCount = outcome.frameCount
+
+                    switch res.status {
+                    case .stitched:
+                        self.hudState.isWarning = false
+                        self.hudState.statusMessage = "Scroll down smoothly (\(outcome.frameCount) stitched)"
+                    case .reanchoredAfterGap:
+                        self.hudState.isWarning = true
+                        self.hudState.statusMessage = "Skipped fast gap — resumed (\(outcome.frameCount) stitched)"
+                    case .lostOverlap:
+                        self.hudState.isWarning = true
+                        self.hudState.statusMessage = "Scrolled too fast — scroll back up slightly or slow down"
+                    case .scrolledUp:
+                        self.hudState.isWarning = false
+                        self.hudState.statusMessage = "Scrolled up — continue scrolling down (\(outcome.frameCount) stitched)"
+                    case .reachedLimit:
+                        self.hudState.isWarning = true
+                        self.hudState.reachedLimit = true
+                        self.hudState.statusMessage = "Max capture size reached — click Done"
+                        return
+                    case .unchanged, .initial, .invalidFrame:
+                        break
                     }
                 } catch {
                     // Continue polling gracefully on transient frame capture errors.
@@ -171,11 +237,19 @@ final class ScrollingCaptureController {
     func finish() {
         pollTask?.cancel()
         pollTask = nil
-        let result = stitcher?.makeStitchedImage()
+        let activeWorker = worker
         let display = targetDisplay
         let cb = onComplete
         cleanup()
-        cb?(result, display)
+
+        guard let activeWorker else {
+            cb?(nil, display)
+            return
+        }
+        Task { @MainActor in
+            let result = await activeWorker.finishImage()
+            cb?(result, display)
+        }
     }
 
     func cancel() {
@@ -187,7 +261,7 @@ final class ScrollingCaptureController {
     }
 
     private func cleanup() {
-        stitcher = nil
+        worker = nil
         targetDisplay = nil
         onComplete = nil
         if let f = framePanel {
@@ -236,7 +310,7 @@ final class ScrollingCaptureController {
         if y < dFrame.minY + 48 {
             y = min(dFrame.maxY - display.safeAreaTop - size.height - 14, appKitRect.maxY + 14)
         }
-        let p = NonActivatingScrollHUDPanel(contentRect: NSRect(x: x.rounded(), y: y.rounded(), width: size.width, height: size.height))
+        let p = NonActivatingScrollHUDPanel(contentRect: NSRect(x: x.rounded(), y: y.rounded(), width: max(310, size.width), height: size.height))
         p.contentView = hosting
         p.orderFrontRegardless()
         hudPanel = p

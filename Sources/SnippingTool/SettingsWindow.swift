@@ -50,6 +50,7 @@ private final class HotkeyCaptureNSView: NSView {
 private struct HotkeyRecorderButton: NSViewRepresentable {
     let settings: SettingsStore
     let recorderState: HotkeyRecorderState
+    let onRecordingChanged: (Bool) -> Void
 
     func makeNSView(context: Context) -> NSView {
         let container = NSView(frame: NSRect(x: 0, y: 0, width: 150, height: 26))
@@ -58,10 +59,12 @@ private struct HotkeyRecorderButton: NSViewRepresentable {
         captureView.onRecord = { combo in
             recorderState.validationMessage = nil
             recorderState.isRecording = false
+            onRecordingChanged(false)
             settings.hotkey = combo
         }
         captureView.onCancel = {
             recorderState.isRecording = false
+            onRecordingChanged(false)
         }
         captureView.onInvalid = { msg in
             recorderState.validationMessage = msg
@@ -74,6 +77,7 @@ private struct HotkeyRecorderButton: NSViewRepresentable {
         let action = ClosureAction {
             recorderState.validationMessage = nil
             recorderState.isRecording.toggle()
+            onRecordingChanged(recorderState.isRecording)
             if recorderState.isRecording {
                 captureView.window?.makeFirstResponder(captureView)
             }
@@ -101,6 +105,7 @@ private struct HotkeyRecorderButton: NSViewRepresentable {
 private struct SettingsContentView: View {
     let settings: SettingsStore
     let recorderState: HotkeyRecorderState
+    let onRecordingChanged: (Bool) -> Void
     let onChooseFolder: () -> Void
     let onRevealFolder: () -> Void
     let onOpenPermissions: () -> Void
@@ -113,16 +118,21 @@ private struct SettingsContentView: View {
                     .font(.headline)
                 HStack(spacing: 10) {
                     Text("Global Snip Hotkey:")
-                    HotkeyRecorderButton(settings: settings, recorderState: recorderState)
-                        .frame(width: 150, height: 26)
+                    HotkeyRecorderButton(
+                        settings: settings,
+                        recorderState: recorderState,
+                        onRecordingChanged: onRecordingChanged
+                    )
+                    .frame(width: 150, height: 26)
                     Button("Reset (⌘⇧2)") {
                         recorderState.isRecording = false
+                        onRecordingChanged(false)
                         recorderState.validationMessage = nil
                         settings.hotkey = .defaultSnip
                     }
                     .controlSize(.small)
                 }
-                if let msg = recorderState.validationMessage {
+                if let msg = recorderState.validationMessage ?? settings.hotkeyRegistrationError {
                     Text(msg)
                         .font(.caption)
                         .foregroundStyle(.red)
@@ -183,7 +193,7 @@ private struct SettingsContentView: View {
                 Text("Auto-Save & Recents")
                     .font(.headline)
 
-                Toggle("Automatically save flattened PNG copies", isOn: Binding(
+                Toggle("Automatically save PNG copies (edits & redactions update the saved file)", isOn: Binding(
                     get: { settings.autoSaveEnabled },
                     set: { settings.autoSaveEnabled = $0 }
                 ))
@@ -233,6 +243,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     var onOpenPermissions: (() -> Void)?
     var onVisibilityChanged: ((Bool) -> Void)?
+    var onHotkeyRecordingChanged: ((Bool) -> Void)?
 
     var isVisible: Bool { window?.isVisible == true }
 
@@ -245,8 +256,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     func show() {
         settings.refreshLaunchAtLoginStatus()
         if let existing = window {
-            onVisibilityChanged?(true)
             existing.makeKeyAndOrderFront(nil)
+            onVisibilityChanged?(true)
             DispatchQueue.main.async {
                 NSApp.activate(ignoringOtherApps: true)
                 existing.makeKeyAndOrderFront(nil)
@@ -257,6 +268,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let view = SettingsContentView(
             settings: settings,
             recorderState: recorderState,
+            onRecordingChanged: { [weak self] recording in
+                self?.onHotkeyRecordingChanged?(recording)
+            },
             onChooseFolder: { [weak self] in self?.chooseAutoSaveFolder() },
             onRevealFolder: { [weak self] in
                 guard let url = self?.settings.autoSaveFolderURL else { return }
@@ -281,8 +295,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         win.center()
         self.window = win
 
-        onVisibilityChanged?(true)
         win.makeKeyAndOrderFront(nil)
+        onVisibilityChanged?(true)
         DispatchQueue.main.async {
             NSApp.activate(ignoringOtherApps: true)
             win.makeKeyAndOrderFront(nil)
@@ -290,7 +304,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        recorderState.isRecording = false
+        if recorderState.isRecording {
+            recorderState.isRecording = false
+            onHotkeyRecordingChanged?(false)
+        }
         onVisibilityChanged?(false)
     }
 

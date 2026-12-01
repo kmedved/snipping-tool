@@ -29,12 +29,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     )
     private lazy var libraryController = LibraryWindowController(autoSaveStore: autoSaveStore)
 
+    private struct CompositeRequest {
+        weak var controller: EditorWindowController?
+        let direction: ImageTransforms.CompositeDirection
+    }
+
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
     private var captureInFlight = false
     private var activeCountdownSeconds: Int = 0
     private var lastRectangleSelection: (displayID: UInt32, localRect: CGRect)?
-    private var pendingCompositeTarget: (controller: EditorWindowController, direction: ImageTransforms.CompositeDirection)?
 
     init(selfTestOutputDir: URL?) {
         self.selfTestOutputDir = selfTestOutputDir
@@ -94,7 +98,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !captureEngine.hasScreenRecordingPermission {
             onboardingController.show()
-        } else if !flag {
+            return true
+        }
+        // If any Editor window is minimized in the Dock, let macOS restore it rather than starting a snip.
+        if let minimized = NSApp.windows.first(where: { $0.isMiniaturized }) {
+            minimized.deminiaturize(nil)
+            return true
+        }
+        if !flag {
             triggerSnip(fromOwnWindow: false)
         }
         return true
@@ -130,11 +141,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.pinImage(img, scaleFactor: scale, createdAt: date)
         }
         editorManager.onAddCapture = { [weak self] ctrl, dir in
-            self?.pendingCompositeTarget = (ctrl, dir)
-            self?.triggerSnip(fromOwnWindow: true, overrideMode: .rectangle)
+            self?.triggerSnip(
+                fromOwnWindow: true,
+                overrideMode: .rectangle,
+                compositeTarget: CompositeRequest(controller: ctrl, direction: dir)
+            )
         }
         editorManager.onVisibilityChanged = { [weak self] in
             self?.updateActivationPolicy()
+        }
+
+        autoSaveStore.onFileOverwritten = { [weak self] url in
+            self?.libraryController.invalidateThumbnail(for: url)
         }
 
         settingsController.onOpenPermissions = { [weak self] in
@@ -142,6 +160,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         settingsController.onVisibilityChanged = { [weak self] _ in
             self?.updateActivationPolicy()
+        }
+        settingsController.onHotkeyRecordingChanged = { [weak self] isRecording in
+            guard let self else { return }
+            if isRecording {
+                self.hotkeyManager.unregister()
+            } else {
+                self.registerCurrentHotkey()
+            }
         }
 
         libraryController.onOpenRecent = { [weak self] entry in
@@ -182,8 +208,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func registerCurrentHotkey() {
-        hotkeyManager.register(combo: settings.hotkey) { [weak self] in
+        let ok = hotkeyManager.register(combo: settings.hotkey) { [weak self] in
             self?.triggerSnip(fromOwnWindow: false)
+        }
+        if ok {
+            settings.hotkeyRegistrationError = nil
+        } else {
+            settings.hotkeyRegistrationError = "Shortcut \(settings.hotkey.displayString) is unavailable or reserved by macOS. Pick another shortcut."
         }
         statusItem?.button?.toolTip = "Click to snip (\(settings.hotkey.displayString)) · Right-click for menu"
     }
@@ -201,6 +232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let menu = NSMenu()
+        menu.autoenablesItems = false
         menu.delegate = self
         statusItem = item
         statusMenu = menu
@@ -343,7 +375,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             empty.isEnabled = false
             recentsMenu.addItem(empty)
         } else {
-            for entry in autoSaveStore.recents {
+            for entry in autoSaveStore.recents.prefix(15) {
                 let title = entry.pixelWidth > 0
                     ? "\(entry.displayName)  (\(entry.pixelWidth)×\(entry.pixelHeight))"
                     : entry.displayName
@@ -539,7 +571,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func openClipboardInEditor() {
-        guard let img = EditorWindowController.readImageFromGeneralPasteboard() else {
+        guard let (img, scale) = EditorWindowController.readImageFromGeneralPasteboard() else {
             toastController.showBanner(
                 title: "Clipboard is empty",
                 subtitle: "Copy an image first, then press ⇧⌘V to open it here.",
@@ -548,7 +580,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             )
             return
         }
-        let doc = SnipDocument(baseImage: img, scaleFactor: 1.0, captureMode: .rectangle)
+        let doc = SnipDocument(baseImage: img, scaleFactor: scale, captureMode: .rectangle)
         editorManager.openDocument(doc, autoSavedURL: nil, copiedChangeCount: nil)
     }
 
@@ -557,13 +589,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             triggerSnip(fromOwnWindow: false, overrideMode: .rectangle)
             return
         }
+        guard !captureInFlight, !overlayController.isPresenting, !scrollingController.isCapturing else { return }
         guard captureEngine.hasScreenRecordingPermission else {
             onboardingController.show()
             return
         }
         toastController.dismiss()
+        captureInFlight = true
         Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { self.captureInFlight = false }
             do {
                 let snapshot = try await self.captureEngine.captureAllDisplays(excludingOwnApp: true)
                 guard let frame = snapshot.framesByDisplayID[last.displayID] else { return }
@@ -593,7 +628,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Core Snip Loop
 
-    func triggerSnip(fromOwnWindow: Bool, overrideMode: CaptureMode? = nil) {
+    private func triggerSnip(
+        fromOwnWindow: Bool,
+        overrideMode: CaptureMode? = nil,
+        compositeTarget: CompositeRequest? = nil
+    ) {
         if overlayController.isPresenting {
             overlayController.dismiss(outcome: .cancelled)
             return
@@ -615,12 +654,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         toastController.dismiss()
 
-        if fromOwnWindow {
-            NSApp.hide(nil)
-        }
+        // NOTE: Do NOT call NSApp.hide(nil) — ScreenCaptureKit already excludes our own app windows
+        // (`excludingOwnApp: true`), so skipping hide avoids leaving the Editor/Settings/Pins hidden
+        // after cancel/error/OCR and cuts 220 ms of capture latency.
 
         let delay = settings.delaySeconds
-        if delay > 0 && pendingCompositeTarget == nil {
+        if delay > 0 && compositeTarget == nil {
             delayTimer.start(
                 seconds: delay,
                 hotkeyLabel: settings.hotkey.displayString,
@@ -635,18 +674,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 onComplete: { [weak self] in
                     self?.activeCountdownSeconds = 0
                     self?.updateStatusItemAppearance(button: self?.statusItem?.button, countdown: 0)
-                    self?.executeFreezeAndCapture(openEditorDirectly: fromOwnWindow, waitedForHide: true, overrideMode: overrideMode)
+                    self?.executeFreezeAndCapture(
+                        openEditorDirectly: fromOwnWindow,
+                        overrideMode: overrideMode,
+                        compositeTarget: compositeTarget
+                    )
                 }
             )
         } else {
-            executeFreezeAndCapture(openEditorDirectly: fromOwnWindow, waitedForHide: !fromOwnWindow, overrideMode: overrideMode)
+            executeFreezeAndCapture(
+                openEditorDirectly: fromOwnWindow,
+                overrideMode: overrideMode,
+                compositeTarget: compositeTarget
+            )
         }
     }
 
     private func executeFreezeAndCapture(
         openEditorDirectly: Bool,
-        waitedForHide: Bool,
-        overrideMode: CaptureMode?
+        overrideMode: CaptureMode?,
+        compositeTarget: CompositeRequest?
     ) {
         guard !captureInFlight else { return }
         captureInFlight = true
@@ -665,22 +712,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 ProcessInfo.processInfo.endActivity(activity)
             }
 
-            if !waitedForHide {
-                try? await Task.sleep(for: .milliseconds(220))
-            }
-
             let initialMode = overrideMode ?? self.settings.lastCaptureMode
-
-            if initialMode == .fullScreen && self.pendingCompositeTarget == nil {
-                do {
-                    let (image, geom) = try await self.captureEngine.captureCursorDisplay(excludingOwnApp: true)
-                    let doc = SnipDocument(baseImage: image, scaleFactor: geom.scaleFactor, captureMode: .fullScreen)
-                    await self.handleCapturedDocument(doc, displayGeometry: geom, openEditorDirectly: openEditorDirectly)
-                } catch {
-                    fputs("[SnippingTool] Full-screen capture failed: \(error.localizedDescription)\n", stderr)
-                }
-                return
-            }
 
             if initialMode == .window {
                 Task { @MainActor [weak self] in
@@ -695,8 +727,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     initialMode: initialMode,
                     windowCaptureIsolatedDefault: self.settings.windowCaptureIsolatedDefault,
                     onModeChanged: { [weak self] newMode in
-                        if overrideMode == nil {
-                            self?.settings.lastCaptureMode = newMode
+                        // Persist core interactive modes only when not an override, and never trap
+                        // future hotkeys in one-shot modes (`fullScreen`/`scrolling`/`ocrQR`).
+                        if overrideMode == nil && compositeTarget == nil {
+                            switch newMode {
+                            case .rectangle, .freeform, .window:
+                                self?.settings.lastCaptureMode = newMode
+                            case .fullScreen, .scrolling, .ocrQR:
+                                break
+                            }
                         }
                         if newMode == .window {
                             Task { @MainActor [weak self] in
@@ -707,31 +746,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     completion: { [weak self] outcome in
                         guard let self else { return }
                         Task { @MainActor in
-                            await self.handleOverlayOutcome(outcome, openEditorDirectly: openEditorDirectly)
+                            await self.handleOverlayOutcome(
+                                outcome,
+                                openEditorDirectly: openEditorDirectly,
+                                compositeTarget: compositeTarget
+                            )
                         }
                     }
                 )
             } catch {
-                self.pendingCompositeTarget = nil
                 fputs("[SnippingTool] Capture failed: \(error.localizedDescription)\n", stderr)
+                self.toastController.showBanner(
+                    title: "Capture failed",
+                    subtitle: error.localizedDescription,
+                    symbol: "exclamationmark.triangle",
+                    displayGeometry: self.captureEngine.currentDisplayLayout()?.displays.first
+                )
             }
         }
     }
 
-    private func handleOverlayOutcome(_ outcome: OverlayOutcome, openEditorDirectly: Bool) async {
-        // Check if this snip was triggered by "Add Capture / Side-by-Side" from an open Editor.
-        if let compositeReq = pendingCompositeTarget {
-            pendingCompositeTarget = nil
+    private func handleOverlayOutcome(
+        _ outcome: OverlayOutcome,
+        openEditorDirectly: Bool,
+        compositeTarget: CompositeRequest?
+    ) async {
+        // Handle "Add Capture / Side-by-Side" bound specifically to this accepted capture request.
+        if let compositeReq = compositeTarget {
+            guard let controller = compositeReq.controller else { return }
             switch outcome {
-            case .captured(let image, _, _, _, _):
-                compositeReq.controller.appendCompositeImage(image, direction: compositeReq.direction)
-                compositeReq.controller.showEmptyOrCurrent()
-            case .capturedFrozenWindow(let candidate, let frozenCrop, _, _):
+            case .captured(let image, let scale, _, _, _):
+                controller.appendCompositeImage(image, additionScale: scale, direction: compositeReq.direction)
+                controller.showEmptyOrCurrent()
+            case .capturedFrozenWindow(let candidate, let frozenCrop, let scale, _):
                 let refined = await captureEngine.refineWindowCropCorners(windowID: candidate.windowID, frozenCrop: frozenCrop, timeoutMs: 250)
-                compositeReq.controller.appendCompositeImage(refined, direction: compositeReq.direction)
-                compositeReq.controller.showEmptyOrCurrent()
+                controller.appendCompositeImage(refined, additionScale: scale, direction: compositeReq.direction)
+                controller.showEmptyOrCurrent()
+            case .requestedIsolatedWindow(let candidate, _, let scale, let geom):
+                do {
+                    let isolated = try await captureEngine.captureIsolatedWindow(windowID: candidate.windowID)
+                    controller.appendCompositeImage(isolated, additionScale: scale, direction: compositeReq.direction)
+                    controller.showEmptyOrCurrent()
+                } catch {
+                    toastController.showBanner(
+                        title: "Isolated window capture failed",
+                        subtitle: "The target window could not be isolated cleanly.",
+                        symbol: "exclamationmark.triangle",
+                        displayGeometry: geom
+                    )
+                    controller.showEmptyOrCurrent()
+                }
             default:
-                compositeReq.controller.showEmptyOrCurrent()
+                controller.showEmptyOrCurrent()
             }
             return
         }
@@ -756,16 +822,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let doc = SnipDocument(baseImage: refined, scaleFactor: scale, captureMode: .window)
             await handleCapturedDocument(doc, displayGeometry: geom, openEditorDirectly: openEditorDirectly)
 
-        case .requestedIsolatedWindow(let candidate, let fallbackImage, let scale, let geom):
-            let finalImage: CGImage
+        case .requestedIsolatedWindow(let candidate, _, let scale, let geom):
+            // Never silently export an occluded display crop when the user explicitly asked for isolated capture.
             do {
-                finalImage = try await captureEngine.captureIsolatedWindow(windowID: candidate.windowID)
+                let finalImage = try await captureEngine.captureIsolatedWindow(windowID: candidate.windowID)
+                let doc = SnipDocument(baseImage: finalImage, scaleFactor: scale, captureMode: .window)
+                await handleCapturedDocument(doc, displayGeometry: geom, openEditorDirectly: openEditorDirectly)
             } catch {
-                fputs("[SnippingTool] Isolated window capture fell back to frozen crop: \(error.localizedDescription)\n", stderr)
-                finalImage = fallbackImage
+                fputs("[SnippingTool] Isolated window capture failed: \(error.localizedDescription)\n", stderr)
+                toastController.showBanner(
+                    title: "Isolated window capture failed",
+                    subtitle: "Window could not be captured cleanly (⌥-click for frozen crop).",
+                    symbol: "exclamationmark.triangle",
+                    displayGeometry: geom
+                )
             }
-            let doc = SnipDocument(baseImage: finalImage, scaleFactor: scale, captureMode: .window)
-            await handleCapturedDocument(doc, displayGeometry: geom, openEditorDirectly: openEditorDirectly)
 
         case .scrollingSelected(let geom, let localRect, let initialCrop):
             scrollingController.start(display: geom, localFlippedRect: localRect, initialCrop: initialCrop) { [weak self] stitched, display in
@@ -818,14 +889,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 scaleFactor: doc.scaleFactor,
                 downscaleTo1x: copiedAt1x
             )
-            copiedChangeCount = receipt.changeCount
+            if receipt.writeSucceeded {
+                copiedChangeCount = receipt.changeCount
+            }
             Task { @MainActor in
                 let ms = await receipt.encodeCompletion.value
                 fputs(String(format: "[SnippingTool] Clipboard PNG ready in %.1f ms (1x=%@)\n", ms, copiedAt1x ? "yes" : "no"), stderr)
             }
         }
 
-        let autoSavedURL = await autoSaveStore.autoSaveIfEnabled(
+        // Reserve destination path synchronously & encode/write on background queue so UI opens immediately.
+        let autoSavedURL = autoSaveStore.reserveAndAutoSaveInBackground(
             image: doc.baseImage,
             scaleFactor: doc.scaleFactor,
             createdAt: doc.createdAt
@@ -870,6 +944,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         attachedTo: nil
                     )
                 }
+            )
+        } else if settings.postHotkeyBehavior == .copyOnly {
+            toastController.showBanner(
+                title: copiedAt1x ? "Snip copied at 1×" : "Snip copied to clipboard",
+                subtitle: "\(doc.baseImage.width) × \(doc.baseImage.height) px",
+                symbol: "checkmark.circle.fill",
+                displayGeometry: displayGeometry
             )
         }
     }

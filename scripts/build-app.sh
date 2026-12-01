@@ -131,11 +131,28 @@ if ! echo "$DR_OUTPUT" | grep -qi "$PINNED_SHA1"; then
     exit 1
 fi
 
-rm -rf "$APP_PATH"
-mv "$STAGE_APP" "$APP_PATH"
-# Remove any stale ~/Applications copy so LaunchServices only ever resolves /Applications.
+# Atomic recoverable replacement: keep previous bundle until the new bundle is in place.
+BACKUP_APP="$INSTALL_DIR/.$APP_NAME.backup.$$.app"
+rm -rf "$BACKUP_APP"
+if [[ -d "$APP_PATH" ]]; then
+    mv "$APP_PATH" "$BACKUP_APP"
+fi
+if mv "$STAGE_APP" "$APP_PATH"; then
+    rm -rf "$BACKUP_APP"
+else
+    echo "ERROR: Failed to move staged bundle into $APP_PATH; restoring previous bundle." >&2
+    if [[ -d "$BACKUP_APP" ]]; then
+        mv "$BACKUP_APP" "$APP_PATH"
+    fi
+    exit 1
+fi
+
+# Remove stale ~/Applications copy ONLY if its CFBundleIdentifier matches our app.
 if [[ -d "$LEGACY_APP_PATH" ]]; then
-    rm -rf "$LEGACY_APP_PATH"
+    LEGACY_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$LEGACY_APP_PATH/Contents/Info.plist" 2>/dev/null || true)"
+    if [[ "$LEGACY_ID" == "$BUNDLE_ID" ]]; then
+        rm -rf "$LEGACY_APP_PATH"
+    fi
 fi
 echo "Installed signed bundle: $APP_PATH"
 

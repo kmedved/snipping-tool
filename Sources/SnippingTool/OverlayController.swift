@@ -22,6 +22,7 @@ final class OverlayPanel: NSPanel {
         backgroundColor = .clear
         animationBehavior = .none
         isReleasedWhenClosed = false
+        allowsToolTipsWhenApplicationIsInactive = true
         collectionBehavior = [
             .canJoinAllSpaces,
             .fullScreenAuxiliary,
@@ -187,7 +188,9 @@ final class OverlayCanvasView: NSView {
     }
 
     private func setupLoupe() {
-        let size: CGFloat = 108
+        // 25x25 odd pixel patch × 4x integer zoom = 100x100 exact grid so the single center pixel sits
+        // dead-center inside the 4x4 crosshair box.
+        let size: CGFloat = 100
         let footerH: CGFloat = 20
         loupeContainer.frame = CGRect(x: 0, y: 0, width: size, height: size + footerH)
         loupeContainer.wantsLayer = true
@@ -207,11 +210,13 @@ final class OverlayCanvasView: NSView {
         loupeCrosshairLayer.frame = loupeImageLayer.frame
         let ch = CGMutablePath()
         let mid = size * 0.5
-        ch.move(to: CGPoint(x: mid, y: 0)); ch.addLine(to: CGPoint(x: mid, y: size))
-        ch.move(to: CGPoint(x: 0, y: mid)); ch.addLine(to: CGPoint(x: size, y: mid))
-        ch.addRect(CGRect(x: mid - 3, y: mid - 3, width: 6, height: 6))
+        ch.move(to: CGPoint(x: mid, y: 0)); ch.addLine(to: CGPoint(x: mid, y: mid - 2))
+        ch.move(to: CGPoint(x: mid, y: mid + 2)); ch.addLine(to: CGPoint(x: mid, y: size))
+        ch.move(to: CGPoint(x: 0, y: mid)); ch.addLine(to: CGPoint(x: mid - 2, y: mid))
+        ch.move(to: CGPoint(x: mid + 2, y: mid)); ch.addLine(to: CGPoint(x: size, y: mid))
+        ch.addRect(CGRect(x: mid - 2, y: mid - 2, width: 4, height: 4))
         loupeCrosshairLayer.path = ch
-        loupeCrosshairLayer.strokeColor = NSColor.white.withAlphaComponent(0.82).cgColor
+        loupeCrosshairLayer.strokeColor = NSColor.white.withAlphaComponent(0.86).cgColor
         loupeCrosshairLayer.fillColor = NSColor.clear.cgColor
         loupeCrosshairLayer.lineWidth = 1.0
         loupeContainer.layer?.addSublayer(loupeCrosshairLayer)
@@ -240,14 +245,45 @@ final class OverlayCanvasView: NSView {
             return
         }
 
-        let pxX = max(0, min(frozenImage.width - 1, Int((pt.x * geometry.scaleFactor).rounded())))
-        let pxY = max(0, min(frozenImage.height - 1, Int((pt.y * geometry.scaleFactor).rounded())))
-        let halfPatch = 13 // 26x26 source pixels zoomed ~4x into 108x108 loupe
-        let sx = max(0, min(frozenImage.width - halfPatch * 2, pxX - halfPatch))
-        let sy = max(0, min(frozenImage.height - halfPatch * 2, pxY - halfPatch))
-        let patchRect = CGRect(x: sx, y: sy, width: min(halfPatch * 2, frozenImage.width), height: min(halfPatch * 2, frozenImage.height))
+        // Floor pixel lookup so cursor anywhere inside pixel (x,y) targets that exact pixel.
+        let pxX = max(0, min(frozenImage.width - 1, Int(floor(pt.x * geometry.scaleFactor))))
+        let pxY = max(0, min(frozenImage.height - 1, Int(floor(pt.y * geometry.scaleFactor))))
+        let half = 12
+        let patchDim = half * 2 + 1 // 25x25 odd patch so center pixel (12, 12) aligns dead-center!
+        let desiredOriginX = pxX - half
+        let desiredOriginY = pxY - half
+        let imgBounds = CGRect(x: 0, y: 0, width: frozenImage.width, height: frozenImage.height)
+        let desiredRect = CGRect(x: desiredOriginX, y: desiredOriginY, width: patchDim, height: patchDim)
+        let srcRect = desiredRect.intersection(imgBounds)
 
-        guard let patch = frozenImage.cropping(to: patchRect) else { return }
+        guard !srcRect.isNull, srcRect.width >= 1, srcRect.height >= 1,
+              let cropped = frozenImage.cropping(to: srcRect)
+        else { return }
+
+        // Keep (pxX, pxY) strictly fixed at the center of the 25x25 patch even near display edges.
+        let patchImage: CGImage
+        if Int(srcRect.width) == patchDim && Int(srcRect.height) == patchDim {
+            patchImage = cropped
+        } else if let ctx = CGContext(
+            data: nil,
+            width: patchDim,
+            height: patchDim,
+            bitsPerComponent: 8,
+            bytesPerRow: patchDim * 4,
+            space: ImageEncoder.sRGBColorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) {
+            ctx.setFillColor(SRGBColor(r: 0.08, g: 0.08, b: 0.10, a: 1).cgColor)
+            ctx.fill(CGRect(x: 0, y: 0, width: patchDim, height: patchDim))
+            let dx = srcRect.minX - desiredRect.minX
+            // CG origin is bottom-left while srcRect/desiredRect are top-down.
+            let dy = desiredRect.maxY - srcRect.maxY
+            ctx.interpolationQuality = .none
+            ctx.draw(cropped, in: CGRect(x: dx, y: dy, width: srcRect.width, height: srcRect.height))
+            patchImage = ctx.makeImage() ?? cropped
+        } else {
+            patchImage = cropped
+        }
 
         // Read center pixel sRGB HEX
         var hex = ""
@@ -260,7 +296,7 @@ final class OverlayCanvasView: NSView {
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        loupeImageLayer.contents = patch
+        loupeImageLayer.contents = patchImage
         CATransaction.commit()
 
         loupeInfoLabel.stringValue = "\(pxX),\(pxY) \(hex)"
@@ -326,6 +362,7 @@ final class OverlayCanvasView: NSView {
             onCancel?()
             return
         case 49: // Space
+            if event.isARepeat { return }
             if isDragging && mode == .rectangle {
                 isSpaceRepositioning = true
             } else if !isDragging {
@@ -373,6 +410,15 @@ final class OverlayCanvasView: NSView {
 
     override func rightMouseDown(with event: NSEvent) {
         onCancel?()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        // Ensure secondary displays also become key on hover so cursor rects and keyboard work seamlessly.
+        if let win = window, !win.isKeyWindow {
+            win.makeKey()
+            win.makeFirstResponder(self)
+            win.invalidateCursorRects(for: self)
+        }
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -431,9 +477,8 @@ final class OverlayCanvasView: NSView {
                 let optionHeld = event.modifierFlags.contains(.option)
                 let requestIsolated = windowCaptureIsolatedDefault != optionHeld
                 onSelect?(.window(display: geometry, candidate: hit.window, requestIsolated: requestIsolated))
-            } else {
-                onCancel?()
             }
+            // Clicking empty desktop in Window mode stays in the overlay instead of aborting the session.
 
         case .fullScreen:
             onSelect?(.fullScreen(display: geometry))
@@ -453,11 +498,14 @@ final class OverlayCanvasView: NSView {
         case .rectangle, .scrolling, .ocrQR:
             guard var origin = dragOrigin else { return }
             if isSpaceRepositioning, var rect = currentRect {
+                let oldOrigin = rect.origin
                 let dx = clampedPt.x - lastDragPoint.x
                 let dy = clampedPt.y - lastDragPoint.y
                 rect.origin.x = max(0, min(bounds.width - rect.width, rect.origin.x + dx))
                 rect.origin.y = max(0, min(bounds.height - rect.height, rect.origin.y + dy))
-                origin = CGPoint(x: origin.x + dx, y: origin.y + dy)
+                let appliedDx = rect.origin.x - oldOrigin.x
+                let appliedDy = rect.origin.y - oldOrigin.y
+                origin = CGPoint(x: origin.x + appliedDx, y: origin.y + appliedDy)
                 dragOrigin = origin
                 currentRect = rect
                 lastDragPoint = clampedPt
@@ -513,12 +561,13 @@ final class OverlayCanvasView: NSView {
         switch mode {
         case .rectangle, .scrolling, .ocrQR:
             guard let rect = currentRect else {
-                onCancel?()
+                resetSelectionAndKeepOverlay()
                 return
             }
             let pxRect = geometry.displayPixelRect(fromLocalFlippedRect: rect)
             guard pxRect.rect.width >= 4, pxRect.rect.height >= 4 else {
-                onCancel?()
+                // Stray tiny click resets the selection and keeps the overlay active (Esc or right-click cancels).
+                resetSelectionAndKeepOverlay()
                 return
             }
             switch mode {
@@ -534,7 +583,7 @@ final class OverlayCanvasView: NSView {
             let pts = freeformPoints
             freeformPoints.removeAll()
             guard pts.count >= 3 else {
-                onCancel?()
+                resetSelectionAndKeepOverlay()
                 return
             }
             onSelect?(.freeform(display: geometry, localPoints: pts))
@@ -542,6 +591,17 @@ final class OverlayCanvasView: NSView {
         case .window, .fullScreen:
             break
         }
+    }
+
+    private func resetSelectionAndKeepOverlay() {
+        pillHostingView?.isHidden = false
+        hideBadge()
+        loupeContainer.isHidden = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        freeformLayer.path = nil
+        CATransaction.commit()
+        updateScrimAndBorder(selectionRect: nil, accentBorder: false)
     }
 
     private func updateModeVisuals() {
@@ -723,14 +783,14 @@ final class OverlayCanvasView: NSView {
 }
 
 /// Lockout watchdog: while a `.screenSaver`-level overlay is up, pings the main thread every
-/// 0.5 s from a background queue and calls `_exit(1)` if the main thread stops responding for 3 s.
+/// 0.5 s from a background queue using a monotonic clock and calls `_exit(1)` if stalled for 3 s.
 private nonisolated final class OverlayWatchdog: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.kmedved.SnippingTool.overlay-watchdog", qos: .utility)
     private let lock = NSLock()
     private var timer: DispatchSourceTimer?
-    private var lastHeartbeat: CFAbsoluteTime = 0
+    private var lastHeartbeatNs: UInt64 = 0
     private var isActive = false
-    private let timeoutSeconds: Double = 3.0
+    private let timeoutNs: UInt64 = 3_000_000_000
 
     func start() {
         lock.lock()
@@ -739,7 +799,7 @@ private nonisolated final class OverlayWatchdog: @unchecked Sendable {
             return
         }
         isActive = true
-        lastHeartbeat = CFAbsoluteTimeGetCurrent()
+        lastHeartbeatNs = DispatchTime.now().uptimeNanoseconds
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + 0.5, repeating: 0.5)
         t.setEventHandler { [weak self] in
@@ -760,21 +820,23 @@ private nonisolated final class OverlayWatchdog: @unchecked Sendable {
     }
 
     private func tick() {
+        let now = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         let active = isActive
-        let age = CFAbsoluteTimeGetCurrent() - lastHeartbeat
+        let elapsedNs = now >= lastHeartbeatNs ? (now - lastHeartbeatNs) : 0
         lock.unlock()
 
         guard active else { return }
-        if age > timeoutSeconds {
-            fputs("[SnippingTool] WATCHDOG: Main thread stalled for \(String(format: "%.2f", age))s while overlay active — exiting to prevent lockout.\n", stderr)
+        if elapsedNs > timeoutNs {
+            let ageSec = Double(elapsedNs) / 1_000_000_000.0
+            fputs("[SnippingTool] WATCHDOG: Main thread stalled for \(String(format: "%.2f", ageSec))s while overlay active — exiting to prevent lockout.\n", stderr)
             _exit(1)
         }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.lock.lock()
             if self.isActive {
-                self.lastHeartbeat = CFAbsoluteTimeGetCurrent()
+                self.lastHeartbeatNs = DispatchTime.now().uptimeNanoseconds
             }
             self.lock.unlock()
         }
@@ -822,10 +884,16 @@ final class OverlayController {
         self.pillState = OverlayModePillState(mode: initialMode)
 
         let mouseLocation = AppKitGlobalPoint(NSEvent.mouseLocation)
-        let cursorDisplayID = snapshot.layout.displayContaining(appKitPoint: mouseLocation)?.displayID
-            ?? snapshot.layout.displays.first?.displayID
+        let preferredDisplayID = snapshot.layout.displayContaining(appKitPoint: mouseLocation)?.displayID
+        let presentedDisplays = snapshot.layout.displays.filter { snapshot.framesByDisplayID[$0.displayID] != nil }
+        let pillDisplayID: UInt32?
+        if let preferredDisplayID, presentedDisplays.contains(where: { $0.displayID == preferredDisplayID }) {
+            pillDisplayID = preferredDisplayID
+        } else {
+            pillDisplayID = presentedDisplays.first?.displayID
+        }
 
-        for display in snapshot.layout.displays {
+        for display in presentedDisplays {
             guard let frozenFrame = snapshot.framesByDisplayID[display.displayID] else { continue }
             let panel = OverlayPanel()
             panel.setFrame(display.appKitFrame.rect, display: false)
@@ -837,7 +905,7 @@ final class OverlayController {
                 windowsFrontToBack: snapshot.windowsFrontToBack,
                 initialMode: initialMode,
                 windowCaptureIsolatedDefault: windowCaptureIsolatedDefault,
-                showModePill: display.displayID == cursorDisplayID,
+                showModePill: display.displayID == pillDisplayID,
                 pillState: pillState,
                 hideScrimForAlignmentTest: hideScrimForAlignmentTest
             )
@@ -857,7 +925,7 @@ final class OverlayController {
             views[display.displayID] = view
         }
 
-        if let cursorDisplayID, let keyPanel = panels[cursorDisplayID] {
+        if let keyPanel = (pillDisplayID.flatMap { panels[$0] }) ?? panels.values.first {
             keyPanel.makeKey()
             keyPanel.makeFirstResponder(keyPanel.contentView)
             if let cv = keyPanel.contentView {

@@ -19,6 +19,7 @@ private final class PinnedImagePanel: NSPanel {
         isMovableByWindowBackground = true
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
+        allowsToolTipsWhenApplicationIsInactive = true
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
     }
 
@@ -33,8 +34,10 @@ private final class PinnedContentView: NSView, NSDraggingSource {
     private let imageView = NSImageView()
     private let toolbarContainer = NSVisualEffectView()
     private let opacityButton = NSButton()
-    private var activePromise: PNGFilePromiseDelegate?
+    private var activePromises: [ObjectIdentifier: PNGFilePromiseDelegate] = [:]
     private var isSemiTransparent = false
+
+    override var acceptsFirstResponder: Bool { true }
 
     var onCopy: ((Bool) -> Void)?
     var onEdit: (() -> Void)?
@@ -163,18 +166,21 @@ private final class PinnedContentView: NSView, NSDraggingSource {
     }
 
     override func mouseDown(with event: NSEvent) {
+        window?.makeKey()
+        window?.makeFirstResponder(self)
         // Hold Option + drag to drag out PNG file directly into Slack/Mail/Finder; plain drag moves the pin window.
         if event.modifierFlags.contains(.option) {
             let filename = AutoSaveStore.makeTimestampFilename(for: createdAt, ext: "png")
             let delegate = PNGFilePromiseDelegate(image: image, scaleFactor: scaleFactor, suggestedFilename: filename)
-            activePromise = delegate
             let provider = NSFilePromiseProvider(fileType: UTType.png.identifier, delegate: delegate)
             let item = NSDraggingItem(pasteboardWriter: provider)
             item.setDraggingFrame(bounds, contents: imageView.image)
-            beginDraggingSession(with: [item], event: event, source: self)
+            let session = beginDraggingSession(with: [item], event: event, source: self)
+            activePromises[ObjectIdentifier(session)] = delegate
             return
         }
-        super.mouseDown(with: event)
+        // Explicitly initiate window drag since the full-bleed NSImageView overrides mouseDownCanMoveWindow.
+        window?.performDrag(with: event)
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -214,6 +220,14 @@ private final class PinnedContentView: NSView, NSDraggingSource {
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
         .copy
+    }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        let key = ObjectIdentifier(session)
+        // Keep delegate alive briefly for asynchronous file-promise delivery after drop, then release.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+            self?.activePromises.removeValue(forKey: key)
+        }
     }
 }
 
@@ -279,6 +293,8 @@ final class PinnedWindowManager {
         }
 
         panel.contentView = view
+        panel.initialFirstResponder = view
+        panel.makeFirstResponder(view)
         panel.orderFrontRegardless()
         panels[panelID] = panel
     }

@@ -99,6 +99,7 @@ nonisolated final class PNGPasteboardProvider: NSObject, NSPasteboardItemDataPro
 
 struct ClipboardWriteReceipt: Sendable {
     let changeCount: Int
+    let writeSucceeded: Bool
     let encodeCompletion: Task<Double, Never>
 }
 
@@ -131,10 +132,11 @@ final class ClipboardService {
         item.setDataProvider(provider, forTypes: [.png])
 
         pasteboard.clearContents()
-        pasteboard.writeObjects([item])
+        let wrote = pasteboard.writeObjects([item])
         let writtenChangeCount = pasteboard.changeCount
 
         let completionTask = Task<Double, Never> { @MainActor in
+            guard wrote else { return 0 }
             let (data, elapsedMs): (Data?, Double) = await withCheckedContinuation { continuation in
                 provider.startEagerEncode { data, elapsedMs in
                     continuation.resume(returning: (data, elapsedMs))
@@ -148,6 +150,6 @@ final class ClipboardService {
             return elapsedMs
         }
 
-        return ClipboardWriteReceipt(changeCount: writtenChangeCount, encodeCompletion: completionTask)
+        return ClipboardWriteReceipt(changeCount: writtenChangeCount, writeSucceeded: wrote, encodeCompletion: completionTask)
     }
 }

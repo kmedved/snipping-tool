@@ -28,7 +28,7 @@ final class EditorWindowManager {
     }
 
     var hasVisibleEditor: Bool {
-        controllers.contains { $0.isVisible }
+        controllers.contains { $0.isVisible || ($0.nsWindow?.isMiniaturized == true) }
     }
 
     var activeController: EditorWindowController? {

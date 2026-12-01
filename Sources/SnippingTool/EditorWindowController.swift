@@ -19,6 +19,7 @@ final class EditorWindowState {
     var copiedBadgeText: String = ""
     var justCopiedFlash: Bool = false
     var isDirtySinceLastCopy: Bool = false
+    var hasUnsyncedAutoSaveEdits: Bool = false
     var lastWriteChangeCount: Int?
     var canUndo: Bool = false
     var canRedo: Bool = false
@@ -41,6 +42,8 @@ final class EditorWindowState {
     var sampledColorHex: String?
 
     // Popover visibility flags (all driven by @Observable — zero @State macros!)
+    var showModePopover: Bool = false
+    var showDelayPopover: Bool = false
     var showPenPopover: Bool = false
     var showHighlighterPopover: Bool = false
     var showEraserPopover: Bool = false
@@ -55,11 +58,14 @@ final class EditorWindowState {
     var resizeWidthInput: String = ""
     var resizeHeightInput: String = ""
     var resizeLockAspect: Bool = true
+    var resizeError: String?
 
     // Empty-state miniature thumbnails
     var recentThumbnails: [URL: NSImage] = [:]
 
     func closeAllPopovers() {
+        showModePopover = false
+        showDelayPopover = false
         showPenPopover = false
         showHighlighterPopover = false
         showEraserPopover = false
@@ -75,7 +81,7 @@ final class EditorWindowState {
 /// Compact drag-out PNG handle embedded in the subtle footer bar.
 private final class CompactDragHandleNSView: NSView, NSDraggingSource {
     var imageProvider: (() -> (CGImage, CGFloat, Date)?)?
-    private var activePromise: PNGFilePromiseDelegate?
+    private var activePromises: [ObjectIdentifier: PNGFilePromiseDelegate] = [:]
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -100,7 +106,6 @@ private final class CompactDragHandleNSView: NSView, NSDraggingSource {
         guard let (image, scale, date) = imageProvider?() else { return }
         let filename = AutoSaveStore.makeTimestampFilename(for: date, ext: "png")
         let delegate = PNGFilePromiseDelegate(image: image, scaleFactor: scale, suggestedFilename: filename)
-        activePromise = delegate
 
         let provider = NSFilePromiseProvider(fileType: UTType.png.identifier, delegate: delegate)
         let item = NSDraggingItem(pasteboardWriter: provider)
@@ -109,11 +114,19 @@ private final class CompactDragHandleNSView: NSView, NSDraggingSource {
         let previewSize = NSSize(width: min(140, max(44, previewH * aspect)), height: previewH)
         let preview = NSImage(cgImage: image, size: previewSize)
         item.setDraggingFrame(NSRect(origin: .zero, size: previewSize), contents: preview)
-        beginDraggingSession(with: [item], event: event, source: self)
+        let session = beginDraggingSession(with: [item], event: event, source: self)
+        activePromises[ObjectIdentifier(session)] = delegate
     }
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
         .copy
+    }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        let key = ObjectIdentifier(session)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+            self?.activePromises.removeValue(forKey: key)
+        }
     }
 }
 
@@ -174,8 +187,6 @@ private struct Win11CommandBarView: View {
     let onScreenColorSampler: () -> Void
     let onUndo: () -> Void
     let onRedo: () -> Void
-    let onZoomTo: (Double) -> Void
-    let onZoomFit: () -> Void
     let onSelectBackdrop: (BackdropPreset) -> Void
     let onPin: () -> Void
     let onCopy: () -> Void
@@ -211,15 +222,11 @@ private struct Win11CommandBarView: View {
             .buttonStyle(.plain)
             .help("New Snip (⌘N / \(settings.hotkey.displayString))")
 
-            // Mode dropdown (compact like Win11)
-            Menu {
-                modeMenuItem(.rectangle, title: "Rectangle", symbol: "rectangle.dashed")
-                modeMenuItem(.window, title: "Window", symbol: "macwindow")
-                modeMenuItem(.fullScreen, title: "Full Screen", symbol: "rectangle.inset.filled")
-                modeMenuItem(.freeform, title: "Freeform", symbol: "lasso")
-                Divider()
-                modeMenuItem(.scrolling, title: "Scrolling Capture", symbol: "arrow.up.arrow.down")
-                modeMenuItem(.ocrQR, title: "Instant OCR / QR Scan", symbol: "text.viewfinder")
+            // Mode dropdown pill (explicit chevron + pill surface, matching Windows 11)
+            Button {
+                let next = !state.showModePopover
+                state.closeAllPopovers()
+                state.showModePopover = next
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: modeSymbol(settings.lastCaptureMode))
@@ -228,51 +235,64 @@ private struct Win11CommandBarView: View {
                         .font(.system(size: 8.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
+                .foregroundStyle(.primary)
                 .frame(height: 30)
-                .padding(.horizontal, 8)
-                .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .padding(.horizontal, 9)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(state.showModePopover ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.07))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                )
+                .contentShape(Rectangle())
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
+            .buttonStyle(.plain)
+            .accessibilityLabel("Capture Mode: \(modeTitle(settings.lastCaptureMode))")
             .help("Capture Mode")
+            .popover(isPresented: Binding(get: { state.showModePopover }, set: { state.showModePopover = $0 }), arrowEdge: .bottom) {
+                modePopoverContent
+            }
 
-            // Delay dropdown
-            Menu {
-                ForEach(SettingsStore.allowedDelays, id: \.self) { sec in
-                    Button {
-                        settings.delaySeconds = sec
-                    } label: {
-                        HStack {
-                            Text(sec == 0 ? "No delay" : "\(sec) second delay")
-                            if settings.delaySeconds == sec {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
+            // Delay dropdown pill (always displays active timer badge + chevron)
+            Button {
+                let next = !state.showDelayPopover
+                state.closeAllPopovers()
+                state.showDelayPopover = next
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "timer")
                         .font(.system(size: 12.5))
                     if settings.delaySeconds > 0 {
                         Text("\(settings.delaySeconds)s")
-                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                     }
                     Image(systemName: "chevron.down")
                         .font(.system(size: 8.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
+                .foregroundStyle(settings.delaySeconds > 0 ? Color.accentColor : .primary)
                 .frame(height: 30)
-                .padding(.horizontal, 8)
-                .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .padding(.horizontal, 9)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(state.showDelayPopover || settings.delaySeconds > 0 ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.07))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                )
+                .contentShape(Rectangle())
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
+            .buttonStyle(.plain)
+            .accessibilityLabel(settings.delaySeconds == 0 ? "Delay Timer: None" : "Delay Timer: \(settings.delaySeconds) seconds")
             .help("Delay Timer")
+            .popover(isPresented: Binding(get: { state.showDelayPopover }, set: { state.showDelayPopover = $0 }), arrowEdge: .bottom) {
+                delayPopoverContent
+            }
 
-            Spacer(minLength: 10)
+            Spacer(minLength: 8)
 
             // CENTER CLUSTER: Clean Windows 11 ink & markup icons with flyout popovers
             if state.hasDocument {
@@ -288,9 +308,9 @@ private struct Win11CommandBarView: View {
                         onSelectTool(.select)
                     }
 
-                    // Ballpoint Pen (B / P) + Popover
+                    // Ballpoint Pen (B / P) + Popover (distinct `pencil` glyph avoids "Font Color A" confusion next to Aa)
                     toolbarIconButton(
-                        symbol: "pencil.tip",
+                        symbol: "pencil",
                         active: state.activeTool == .pen,
                         accentUnderline: state.strokeColor,
                         help: "Ballpoint Pen (B) — click again for color & size"
@@ -349,7 +369,7 @@ private struct Win11CommandBarView: View {
                             Text("Stroke Eraser")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
-                            Text("Drag across any ink, shape, or text to remove it. Redactions stay protected.")
+                            Text("Drag across any ink, shape, or text to remove it. Redactions & pixelation stay protected.")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -488,21 +508,11 @@ private struct Win11CommandBarView: View {
                 }
             }
 
-            Spacer(minLength: 10)
+            Spacer(minLength: 8)
 
-            // RIGHT CLUSTER: Clean icon-only Windows 11 actions
-            HStack(spacing: 2) {
+            // RIGHT CLUSTER: Clean Windows 11 actions (Zoom moved to clickable footer 100% pill; Copy elevated as primary action)
+            HStack(spacing: 3) {
                 if state.hasDocument {
-                    // Zoom popover
-                    toolbarIconButton(symbol: "magnifyingglass", active: state.showZoomPopover, accentUnderline: nil, help: "Zoom (\(state.zoomPercent)%)") {
-                        let next = !state.showZoomPopover
-                        state.closeAllPopovers()
-                        state.showZoomPopover = next
-                    }
-                    .popover(isPresented: Binding(get: { state.showZoomPopover }, set: { state.showZoomPopover = $0 }), arrowEdge: .bottom) {
-                        zoomPopoverContent
-                    }
-
                     // Backdrop / Pretty Framing popover
                     toolbarIconButton(
                         symbol: "sparkles.rectangle.stack",
@@ -528,16 +538,30 @@ private struct Win11CommandBarView: View {
                         onSaveAs()
                     }
 
-                    // Copy (⌘C) — morphs cleanly to green checkmark when copied
-                    toolbarIconButton(
-                        symbol: state.justCopiedFlash ? "checkmark" : "doc.on.doc",
-                        active: false,
-                        accentUnderline: nil,
-                        tintOverride: state.justCopiedFlash ? .green : nil,
-                        help: "Copy PNG (⌘C) · Option+⌘C for 1× scale"
-                    ) {
-                        onCopy()
+                    // Copy (⌘C) — primary export action with subtle pill weight & green checkmark confirmation
+                    Button(action: onCopy) {
+                        HStack(spacing: 4) {
+                            Image(systemName: state.justCopiedFlash ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 12, weight: .semibold))
+                            Text(state.justCopiedFlash ? "Copied" : "Copy")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundStyle(state.justCopiedFlash ? Color.green : Color.primary)
+                        .frame(height: 28)
+                        .padding(.horizontal, 10)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(state.justCopiedFlash ? Color.green.opacity(0.16) : Color.primary.opacity(0.08))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(state.justCopiedFlash ? Color.green.opacity(0.35) : Color.primary.opacity(0.10), lineWidth: 0.6)
+                        )
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Copy PNG")
+                    .help("Copy PNG (⌘C) · Option+⌘C for 1× scale")
 
                     // Share
                     toolbarIconButton(symbol: "square.and.arrow.up", active: false, accentUnderline: nil, help: "Share…") {
@@ -588,6 +612,86 @@ private struct Win11CommandBarView: View {
     }
 
     // MARK: - Popovers
+
+    private var modePopoverContent: some View {
+        let items: [(CaptureMode, String, String)] = [
+            (.rectangle, "Rectangle", "rectangle.dashed"),
+            (.window, "Window", "macwindow"),
+            (.fullScreen, "Full Screen", "rectangle.inset.filled"),
+            (.freeform, "Freeform", "lasso"),
+            (.scrolling, "Scrolling Capture", "arrow.up.arrow.down"),
+            (.ocrQR, "Instant OCR / QR Scan", "text.viewfinder"),
+        ]
+        return VStack(alignment: .leading, spacing: 2) {
+            Text("Capture Mode")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 4)
+            ForEach(items, id: \.0) { (mode, title, symbol) in
+                let selected = settings.lastCaptureMode == mode
+                Button {
+                    settings.lastCaptureMode = mode
+                    state.showModePopover = false
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: symbol)
+                            .frame(width: 16)
+                        Text(title)
+                            .font(.system(size: 12.5))
+                        Spacer()
+                        if selected {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(selected ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(8)
+        .frame(width: 210)
+    }
+
+    private var delayPopoverContent: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Delay Timer")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 4)
+            ForEach(SettingsStore.allowedDelays, id: \.self) { sec in
+                let selected = settings.delaySeconds == sec
+                Button {
+                    settings.delaySeconds = sec
+                    state.showDelayPopover = false
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(sec == 0 ? "No delay" : "\(sec) second delay")
+                            .font(.system(size: 12.5))
+                        Spacer()
+                        if selected {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(selected ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(8)
+        .frame(width: 170)
+    }
 
     private var penPopoverContent: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -660,9 +764,9 @@ private struct Win11CommandBarView: View {
             (.ellipse, "circle", "Oval (O)"),
             (.counter, "1.circle.fill", "Step ① (N)"),
             (.spotlight, "sun.max.fill", "Spotlight (S)"),
-            (.pixelate, "checkerboard.rectangle", "Blur/Pixel (M)"),
-            (.magnifier, "plus.magnifyingglass", "Magnifier"),
-            (.redact, "rectangle.fill", "Redact (K)"),
+            (.pixelate, "checkerboard.rectangle", "Pixelate (M)"),
+            (.magnifier, "plus.magnifyingglass", "Magnifier (Z)"),
+            (.redact, "rectangle.fill", "Solid Redact (K)"),
         ]
         return VStack(alignment: .leading, spacing: 12) {
             Text("Shapes & Callouts")
@@ -675,6 +779,7 @@ private struct Win11CommandBarView: View {
                     Button {
                         state.lastShapeTool = tool
                         onSelectTool(tool)
+                        state.showShapesPopover = false
                     } label: {
                         VStack(spacing: 4) {
                             Image(systemName: sym)
@@ -694,6 +799,10 @@ private struct Win11CommandBarView: View {
                     .buttonStyle(.plain)
                 }
             }
+
+            Text("Use Solid Redact (K) for secrets; Pixelate (M) is cosmetic.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
 
             Divider()
 
@@ -751,35 +860,6 @@ private struct Win11CommandBarView: View {
         }
         .padding(14)
         .frame(width: 225)
-    }
-
-    private var zoomPopoverContent: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 10) {
-                Button { onZoomTo(max(0.1, state.zoomFactor / 1.25)) } label: {
-                    Image(systemName: "minus.magnifyingglass")
-                }
-                Slider(value: Binding(
-                    get: { state.zoomFactor },
-                    set: { onZoomTo($0) }
-                ), in: 0.2...4.0)
-                Button { onZoomTo(min(8.0, state.zoomFactor * 1.25)) } label: {
-                    Image(systemName: "plus.magnifyingglass")
-                }
-            }
-            HStack {
-                Text("\(state.zoomPercent)%")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("Actual Size (100%)") { onZoomTo(1.0) }
-                    .controlSize(.small)
-                Button("Fit") { onZoomFit() }
-                    .controlSize(.small)
-            }
-        }
-        .padding(14)
-        .frame(width: 240)
     }
 
     private var backdropPopoverContent: some View {
@@ -856,11 +936,14 @@ private struct Win11CommandBarView: View {
         }
     }
 
-    private func modeMenuItem(_ mode: CaptureMode, title: String, symbol: String) -> some View {
-        Button {
-            settings.lastCaptureMode = mode
-        } label: {
-            Label(title, systemImage: settings.lastCaptureMode == mode ? "checkmark" : symbol)
+    private func modeTitle(_ mode: CaptureMode) -> String {
+        switch mode {
+        case .rectangle: return "Rectangle"
+        case .freeform: return "Freeform"
+        case .window: return "Window"
+        case .fullScreen: return "Full Screen"
+        case .scrolling: return "Scrolling Capture"
+        case .ocrQR: return "Instant OCR / QR"
         }
     }
 
@@ -893,6 +976,7 @@ private struct Win11CommandBarView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(help)
         .help(help)
     }
 }
@@ -1140,10 +1224,12 @@ private struct Win11EmptyStateView: View {
     }
 }
 
-/// Minimal Windows 11-style subtle footer bar with clickable Quick Resize dimensions pill & drag-out grip.
+/// Minimal Windows 11-style subtle footer bar with clickable Quick Resize, clickable Zoom 100% pill & drag-out grip.
 private struct Win11StatusFooterView: View {
     let state: EditorWindowState
     let onApplyResize: (Int, Int) -> Void
+    let onZoomTo: (Double) -> Void
+    let onZoomFit: () -> Void
     let onRevealFile: () -> Void
     let dragImageProvider: () -> (CGImage, CGFloat, Date)?
 
@@ -1152,6 +1238,7 @@ private struct Win11StatusFooterView: View {
             Button {
                 state.resizeWidthInput = "\(state.contentWidth)"
                 state.resizeHeightInput = "\(state.contentHeight)"
+                state.resizeError = nil
                 state.showResizePopover.toggle()
             } label: {
                 HStack(spacing: 4) {
@@ -1196,10 +1283,23 @@ private struct Win11StatusFooterView: View {
                     .foregroundStyle(state.isDirtySinceLastCopy ? .orange : .secondary)
             }
 
-            Text("\(state.zoomPercent)%")
-                .font(.system(size: 11).monospacedDigit())
-                .foregroundStyle(.secondary)
-                .frame(minWidth: 34, alignment: .trailing)
+            Button {
+                let next = !state.showZoomPopover
+                state.closeAllPopovers()
+                state.showZoomPopover = next
+            } label: {
+                Text("\(state.zoomPercent)%")
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 4))
+            }
+            .buttonStyle(.plain)
+            .help("Click to Adjust Zoom (⌘+ / ⌘- / ⌘0)")
+            .popover(isPresented: Binding(get: { state.showZoomPopover }, set: { state.showZoomPopover = $0 }), arrowEdge: .top) {
+                zoomPopoverContent
+            }
 
             CompactDragHandleRepresentable(imageProvider: dragImageProvider)
                 .frame(width: 22, height: 18)
@@ -1209,9 +1309,38 @@ private struct Win11StatusFooterView: View {
         .background(.bar)
     }
 
+    private var zoomPopoverContent: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                Button { onZoomTo(max(0.1, state.zoomFactor / 1.25)) } label: {
+                    Image(systemName: "minus.magnifyingglass")
+                }
+                Slider(value: Binding(
+                    get: { max(0.2, min(8.0, state.zoomFactor)) },
+                    set: { onZoomTo($0) }
+                ), in: 0.2...8.0)
+                Button { onZoomTo(min(8.0, state.zoomFactor * 1.25)) } label: {
+                    Image(systemName: "plus.magnifyingglass")
+                }
+            }
+            HStack {
+                Text("\(state.zoomPercent)%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Actual (100%)") { onZoomTo(1.0) }
+                    .controlSize(.small)
+                Button("Fit") { onZoomFit() }
+                    .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .frame(width: 240)
+    }
+
     private var resizePopoverContent: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Resize Snip")
+            Text(state.backdrop == .none ? "Resize Snip" : "Resize Content (px, before backdrop)")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
 
@@ -1219,6 +1348,7 @@ private struct Win11StatusFooterView: View {
                 Button("50%") {
                     let nw = max(16, state.contentWidth / 2)
                     let nh = max(16, state.contentHeight / 2)
+                    state.resizeError = nil
                     state.showResizePopover = false
                     onApplyResize(nw, nh)
                 }
@@ -1228,6 +1358,7 @@ private struct Win11StatusFooterView: View {
                     Button("1× Logical") {
                         let nw = max(16, Int((CGFloat(state.contentWidth) / state.scaleFactor).rounded()))
                         let nh = max(16, Int((CGFloat(state.contentHeight) / state.scaleFactor).rounded()))
+                        state.resizeError = nil
                         state.showResizePopover = false
                         onApplyResize(nw, nh)
                     }
@@ -1242,9 +1373,15 @@ private struct Win11StatusFooterView: View {
                     get: { state.resizeWidthInput },
                     set: { newVal in
                         state.resizeWidthInput = newVal
-                        if state.resizeLockAspect, let w = Int(newVal), w > 0, state.contentWidth > 0 {
-                            let h = max(1, Int((Double(w) * Double(state.contentHeight) / Double(state.contentWidth)).rounded()))
-                            state.resizeHeightInput = "\(h)"
+                        state.resizeError = nil
+                        if state.resizeLockAspect,
+                           let w = Int(newVal), w > 0, w <= ImageEncoder.maxSafeImageDimension,
+                           state.contentWidth > 0
+                        {
+                            let rawH = (Double(w) * Double(state.contentHeight) / Double(state.contentWidth)).rounded()
+                            if rawH.isFinite && rawH >= 1 && rawH <= Double(ImageEncoder.maxSafeImageDimension) {
+                                state.resizeHeightInput = "\(Int(rawH))"
+                            }
                         }
                     }
                 ))
@@ -1257,14 +1394,27 @@ private struct Win11StatusFooterView: View {
                     get: { state.resizeHeightInput },
                     set: { newVal in
                         state.resizeHeightInput = newVal
-                        if state.resizeLockAspect, let h = Int(newVal), h > 0, state.contentHeight > 0 {
-                            let w = max(1, Int((Double(h) * Double(state.contentWidth) / Double(state.contentHeight)).rounded()))
-                            state.resizeWidthInput = "\(w)"
+                        state.resizeError = nil
+                        if state.resizeLockAspect,
+                           let h = Int(newVal), h > 0, h <= ImageEncoder.maxSafeImageDimension,
+                           state.contentHeight > 0
+                        {
+                            let rawW = (Double(h) * Double(state.contentWidth) / Double(state.contentHeight)).rounded()
+                            if rawW.isFinite && rawW >= 1 && rawW <= Double(ImageEncoder.maxSafeImageDimension) {
+                                state.resizeWidthInput = "\(Int(rawW))"
+                            }
                         }
                     }
                 ))
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 72)
+            }
+
+            if let err = state.resizeError {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             HStack {
@@ -1276,17 +1426,27 @@ private struct Win11StatusFooterView: View {
                 .font(.caption)
                 Spacer()
                 Button("Apply") {
-                    if let w = Int(state.resizeWidthInput), let h = Int(state.resizeHeightInput), w >= 8, h >= 8 {
-                        state.showResizePopover = false
-                        onApplyResize(w, h)
+                    guard let w = Int(state.resizeWidthInput),
+                          let h = Int(state.resizeHeightInput),
+                          w >= 8, h >= 8
+                    else {
+                        state.resizeError = "Enter positive integer dimensions (min 8 px)."
+                        return
                     }
+                    guard ImageEncoder.isSafeBitmapSize(width: w, height: h) else {
+                        state.resizeError = "Size too large (max \(ImageEncoder.maxSafeImageDimension) px / 256 MB)."
+                        return
+                    }
+                    state.resizeError = nil
+                    state.showResizePopover = false
+                    onApplyResize(w, h)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
             }
         }
         .padding(14)
-        .frame(width: 230)
+        .frame(width: 245)
     }
 }
 
@@ -1304,6 +1464,9 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
     private var footerHost: NSHostingView<Win11StatusFooterView>?
     private var footerSep: NSBox?
     private var scrollView: EditorCanvasScrollView?
+    private var undoObservers: [NSObjectProtocol] = []
+    private var ocrRequestCounter: UInt64 = 0
+    private var isWindowClosed = false
 
     var onRequestNewSnip: (() -> Void)?
     var onStartSpecificMode: ((CaptureMode) -> Void)?
@@ -1325,6 +1488,33 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
         self.autoSaveStore = autoSaveStore
         self.clipboardService = clipboardService
         super.init()
+        restorePersistedToolSettings()
+    }
+
+    isolated deinit {
+        for obs in undoObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    private func restorePersistedToolSettings() {
+        let persistedTool = EditorTool(rawValue: settings.lastEditorToolRaw) ?? .pen
+        switch persistedTool {
+        case .crop, .cutOutHorizontal, .cutOutVertical, .liveText:
+            state.activeTool = .pen
+        default:
+            state.activeTool = persistedTool
+        }
+        if state.activeTool.isShapeOrCallout {
+            state.lastShapeTool = state.activeTool
+        }
+        state.strokeColor = settings.lastStrokeColor
+        state.highlighterColor = settings.lastHighlighterColor
+        state.strokeWidthPt = settings.lastStrokeWidthPt
+        state.highlighterWidthPt = settings.lastHighlighterWidthPt
+        state.textFontSizePt = settings.lastTextFontSizePt
+        state.shapeFilled = settings.lastShapeFilled
+        state.textHasBackdrop = settings.lastTextHasBackdrop
     }
 
     func prepareWindowForTabbing() -> NSWindow {
@@ -1334,6 +1524,7 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
 
     func showEmptyOrCurrent() {
         ensureWindow()
+        isWindowClosed = false
         loadRecentThumbnails()
         updateContentVisibility()
         showAndActivate()
@@ -1341,20 +1532,23 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
 
     func openDocument(_ document: SnipDocument, autoSavedURL: URL?, copiedChangeCount: Int?) {
         ensureWindow()
+        isWindowClosed = false
+        ocrRequestCounter &+= 1
         window?.undoManager?.removeAllActions()
         state.closeAllPopovers()
         state.autoSavedURL = autoSavedURL
         state.lastWriteChangeCount = copiedChangeCount
         state.isDirtySinceLastCopy = false
+        state.hasUnsyncedAutoSaveEdits = false
         state.copiedBadgeText = copiedChangeCount != nil ? "Copied ✓" : ""
         state.statusText = ""
         state.sampledColorHex = nil
-        state.activeTool = .pen
         state.backdrop = document.backdrop
         state.isCropping = false
         state.hasSelection = false
 
-        scrollView?.canvasView.activeTool = .pen
+        restorePersistedToolSettings()
+        scrollView?.canvasView.activeTool = state.activeTool
         applyToolSettingsToCanvas()
         scrollView?.canvasView.loadDocument(document)
         syncStateFromCanvas(isUserEdit: false)
@@ -1362,8 +1556,15 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
         window?.title = autoSavedURL?.deletingPathExtension().lastPathComponent ?? "Snipping Tool"
         showAndActivate()
 
+        if let canvas = scrollView?.canvasView {
+            window?.makeFirstResponder(canvas)
+        }
         DispatchQueue.main.async { [weak self] in
-            self?.scrollView?.zoomToFit()
+            guard let self else { return }
+            self.scrollView?.zoomToFit()
+            if let canvas = self.scrollView?.canvasView {
+                self.window?.makeFirstResponder(canvas)
+            }
         }
     }
 
@@ -1393,6 +1594,11 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
             scaleFactor: doc.scaleFactor,
             downscaleTo1x: downscaleTo1x
         )
+        syncAutoSavedFileIfNeeded(preRendered: rendered)
+        guard receipt.writeSucceeded else {
+            state.statusText = "Failed to write image to clipboard"
+            return
+        }
         state.lastWriteChangeCount = receipt.changeCount
         state.isDirtySinceLastCopy = false
         state.copiedBadgeText = downscaleTo1x ? "Copied (1×) ✓" : "Copied ✓"
@@ -1406,6 +1612,7 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
     func saveCurrentAs() {
         scrollView?.canvasView.commitActiveTextIfNeeded()
         guard let rendered = currentFlattenedImage(), let doc = scrollView?.canvasView.document else { return }
+        syncAutoSavedFileIfNeeded(preRendered: rendered)
         if let saved = autoSaveStore.presentSaveAsPanel(
             for: rendered,
             scaleFactor: doc.scaleFactor,
@@ -1424,45 +1631,96 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
 
     func applyResize(width: Int, height: Int) {
         scrollView?.canvasView.commitActiveTextIfNeeded()
+        guard ImageEncoder.isSafeBitmapSize(width: width, height: height) else {
+            state.statusText = "Resize rejected: exceeds maximum safe image size"
+            return
+        }
         guard let doc = scrollView?.canvasView.document,
               let content = DocumentRenderer.renderContent(doc),
               let resized = ImageEncoder.resize(content, width: width, height: height)
-        else { return }
+        else {
+            state.statusText = "Resize failed"
+            return
+        }
         let newScale: CGFloat = (width <= Int((CGFloat(content.width) / max(1, doc.scaleFactor)).rounded())) ? 1.0 : doc.scaleFactor
         scrollView?.canvasView.replaceWholeDocument(with: resized, newScaleFactor: newScale, actionName: "Resize Image")
         state.statusText = "Resized to \(width) × \(height) px"
         DispatchQueue.main.async { [weak self] in self?.scrollView?.zoomToFit() }
     }
 
-    func appendCompositeImage(_ addition: CGImage, direction: ImageTransforms.CompositeDirection) {
+    func appendCompositeImage(
+        _ addition: CGImage,
+        additionScale: CGFloat = 1.0,
+        direction: ImageTransforms.CompositeDirection
+    ) {
         scrollView?.canvasView.commitActiveTextIfNeeded()
         guard let doc = scrollView?.canvasView.document,
-              let primary = DocumentRenderer.renderContent(doc),
-              let combined = ImageTransforms.composite(primary: primary, addition: addition, direction: direction, gapPx: Int(12 * doc.scaleFactor))
+              let primary = DocumentRenderer.renderContent(doc)
         else { return }
+        let isDark = window?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let gapBg = isDark ? SRGBColor(r: 0.12, g: 0.12, b: 0.14, a: 1.0) : SRGBColor(r: 0.92, g: 0.93, b: 0.95, a: 1.0)
+        guard let combined = ImageTransforms.composite(
+            primary: primary,
+            addition: addition,
+            direction: direction,
+            gapPx: Int(12 * doc.scaleFactor),
+            backgroundColor: gapBg,
+            primaryScale: doc.scaleFactor,
+            additionScale: additionScale
+        ) else { return }
         scrollView?.canvasView.replaceWholeDocument(with: combined, actionName: "Add Capture")
         state.statusText = "Combined into \(combined.width) × \(combined.height) px"
         DispatchQueue.main.async { [weak self] in self?.scrollView?.zoomToFit() }
     }
 
     func pasteClipboardSideBySide(direction: ImageTransforms.CompositeDirection) {
-        guard let img = Self.readImageFromGeneralPasteboard() else {
+        guard let (img, scale) = Self.readImageFromGeneralPasteboard() else {
             state.statusText = "No image on clipboard"
             return
         }
-        appendCompositeImage(img, direction: direction)
+        appendCompositeImage(img, additionScale: scale, direction: direction)
     }
 
-    static func readImageFromGeneralPasteboard() -> CGImage? {
+    /// Reads an sRGB image and its logical DPI scale factor from the general pasteboard,
+    /// opening real image files copied in Finder instead of Finder's file icon.
+    static func readImageFromGeneralPasteboard() -> (image: CGImage, scaleFactor: CGFloat)? {
         let pb = NSPasteboard.general
-        if let png = pb.data(forType: .png), let raw = ImageEncoder.decodeImage(png) {
-            return ImageEncoder.convertToSRGB(raw)
+        func decodeWithScale(_ data: Data) -> (CGImage, CGFloat)? {
+            guard let raw = ImageEncoder.decodeImage(data),
+                  let srgb = ImageEncoder.convertToSRGB(raw)
+            else { return nil }
+            var scale: CGFloat = 1.0
+            if let dpi = ImageEncoder.readImageDPI(data), dpi.dpiWidth > 100 {
+                scale = max(1.0, CGFloat((dpi.dpiWidth / 72.0).rounded()))
+            }
+            return (srgb, scale)
         }
-        if let tiff = pb.data(forType: .tiff), let raw = ImageEncoder.decodeImage(tiff) {
-            return ImageEncoder.convertToSRGB(raw)
+
+        if let png = pb.data(forType: .png), let result = decodeWithScale(png) {
+            return result
         }
-        if let nsImg = NSImage(pasteboard: pb), let cg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-            return ImageEncoder.convertToSRGB(cg)
+        if let tiff = pb.data(forType: .tiff), let result = decodeWithScale(tiff) {
+            return result
+        }
+        // If the user copied an image file in Finder, load its actual pixels rather than Finder's file icon.
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
+            for url in urls {
+                if let type = try? url.resourceValues(forKeys: [.contentTypeKey]).contentType,
+                   type.conforms(to: .image),
+                   let data = try? Data(contentsOf: url),
+                   let result = decodeWithScale(data)
+                {
+                    return result
+                }
+            }
+            // Don't fall through to `NSImage(pasteboard:)` for non-image files (that yields a Finder doc icon).
+            return nil
+        }
+        if let nsImg = NSImage(pasteboard: pb), let cg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil),
+           let srgb = ImageEncoder.convertToSRGB(cg)
+        {
+            let scale = nsImg.size.width > 0 ? max(1.0, (CGFloat(cg.width) / nsImg.size.width).rounded()) : 1.0
+            return (srgb, scale)
         }
         return nil
     }
@@ -1470,11 +1728,13 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
     func performUndo() {
         scrollView?.canvasView.commitActiveTextIfNeeded()
         window?.undoManager?.undo()
+        syncUndoButtonStates()
     }
 
     func performRedo() {
         scrollView?.canvasView.commitActiveTextIfNeeded()
         window?.undoManager?.redo()
+        syncUndoButtonStates()
     }
 
     func zoomIn() {
@@ -1497,21 +1757,49 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
 
     // MARK: - Windows 11 Text Actions (OCR, Live Text, Quick Redact, QR)
 
+    private func nextOCRRequest() -> (id: UInt64, revision: UInt64) {
+        ocrRequestCounter &+= 1
+        let rev = scrollView?.canvasView.documentRevision ?? 0
+        return (ocrRequestCounter, rev)
+    }
+
+    private func isOCRRequestStillValid(id: UInt64, revision: UInt64) -> Bool {
+        guard !isWindowClosed,
+              id == ocrRequestCounter,
+              let canvas = scrollView?.canvasView,
+              canvas.documentRevision == revision
+        else {
+            return false
+        }
+        return true
+    }
+
     func copyAllText() {
         scrollView?.canvasView.commitActiveTextIfNeeded()
         guard let flattened = currentFlattenedImage() else { return }
+        let req = nextOCRRequest()
+        let pbCountAtStart = NSPasteboard.general.changeCount
         state.isBusyOCR = true
         state.statusText = "Recognizing text…"
         let removeBreaks = settings.ocrRemoveLineBreaks
         Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.state.isBusyOCR = false }
+            defer {
+                if self.ocrRequestCounter == req.id { self.state.isBusyOCR = false }
+            }
             do {
                 let text = try await self.ocrService.extractTranscript(from: flattened, removeLineBreaks: removeBreaks)
+                guard self.isOCRRequestStillValid(id: req.id, revision: req.revision) else { return }
+                // Avoid silently clobbering something the user copied externally while OCR was in flight.
+                if NSPasteboard.general.changeCount != pbCountAtStart {
+                    self.state.statusText = "Clipboard changed during scan — click Copy all text again"
+                    return
+                }
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
                 self.state.statusText = "Copied \(text.count) characters of text"
             } catch {
+                guard self.isOCRRequestStillValid(id: req.id, revision: req.revision) else { return }
                 self.state.statusText = error.localizedDescription
             }
         }
@@ -1520,15 +1808,25 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
     func scanQRCode() {
         scrollView?.canvasView.commitActiveTextIfNeeded()
         guard let flattened = currentFlattenedImage() else { return }
+        let req = nextOCRRequest()
+        let pbCountAtStart = NSPasteboard.general.changeCount
         state.isBusyOCR = true
         Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.state.isBusyOCR = false }
+            defer {
+                if self.ocrRequestCounter == req.id { self.state.isBusyOCR = false }
+            }
             if let qr = await self.ocrService.detectQRCode(in: flattened) {
+                guard self.isOCRRequestStillValid(id: req.id, revision: req.revision) else { return }
+                if NSPasteboard.general.changeCount != pbCountAtStart {
+                    self.state.statusText = "Clipboard changed during scan — try QR again"
+                    return
+                }
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(qr, forType: .string)
                 self.state.statusText = "Copied QR: \(qr)"
             } else {
+                guard self.isOCRRequestStillValid(id: req.id, revision: req.revision) else { return }
                 self.state.statusText = "No QR code detected"
             }
         }
@@ -1537,24 +1835,39 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
     func toggleTextActionsMode() {
         guard let canvas = scrollView?.canvasView else { return }
         if state.activeTool == .liveText {
+            ocrRequestCounter &+= 1
             selectTool(.select)
             state.statusText = ""
             return
         }
         canvas.commitActiveTextIfNeeded()
+        runLiveTextAnalysis(enterMode: true)
+    }
+
+    private func runLiveTextAnalysis(enterMode: Bool) {
         guard let flattened = currentFlattenedImage() else { return }
+        let req = nextOCRRequest()
         state.isBusyOCR = true
         state.statusText = "Scanning text…"
         Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.state.isBusyOCR = false }
+            defer {
+                if self.ocrRequestCounter == req.id { self.state.isBusyOCR = false }
+            }
             do {
                 let analysis = try await self.ocrService.analyzeForLiveText(flattened)
-                self.selectTool(.liveText)
+                guard self.isOCRRequestStillValid(id: req.id, revision: req.revision) else { return }
+                if enterMode {
+                    self.selectTool(.liveText)
+                }
+                guard self.state.activeTool == .liveText else { return }
                 self.scrollView?.canvasView.setLiveTextAnalysis(analysis)
                 self.state.statusText = "Text Actions active — select text or click Copy all text / Quick redact"
             } catch {
-                self.selectTool(.liveText)
+                guard self.isOCRRequestStillValid(id: req.id, revision: req.revision) else { return }
+                if enterMode {
+                    self.selectTool(.liveText)
+                }
                 self.state.statusText = error.localizedDescription
             }
         }
@@ -1565,26 +1878,37 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
         guard let doc = scrollView?.canvasView.document,
               let flattenedContent = DocumentRenderer.renderContent(doc)
         else { return }
+        let req = nextOCRRequest()
         let cropOrigin = doc.cropRect?.rect.origin ?? .zero
         state.isBusyOCR = true
         state.statusText = "Scanning for sensitive info…"
         Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.state.isBusyOCR = false }
+            defer {
+                if self.ocrRequestCounter == req.id { self.state.isBusyOCR = false }
+            }
             do {
                 let rects = try await self.ocrService.detectQuickRedactRects(
                     in: flattenedContent,
                     category: category,
                     cropOrigin: cropOrigin
                 )
+                guard self.isOCRRequestStillValid(id: req.id, revision: req.revision) else { return }
                 if rects.isEmpty {
                     self.state.statusText = "No matching items detected"
                 } else {
                     let redactions = rects.map { Annotation.redact(id: UUID(), rect: $0, color: .black) }
                     self.scrollView?.canvasView.appendExternalAnnotations(redactions, actionName: "Quick Redact")
+                    // Immediately scrub any auto-saved copy on disk so redacted secrets never linger.
+                    self.syncAutoSavedFileIfNeeded()
                     self.state.statusText = "Redacted \(redactions.count) item(s) — ⌘Z to undo"
+                    // If Live Text mode is active, refresh the overlay against the post-redaction image.
+                    if self.state.activeTool == .liveText {
+                        self.runLiveTextAnalysis(enterMode: false)
+                    }
                 }
             } catch {
+                guard self.isOCRRequestStillValid(id: req.id, revision: req.revision) else { return }
                 self.state.statusText = error.localizedDescription
             }
         }
@@ -1626,17 +1950,33 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
         picker.show(relativeTo: anchor, of: contentView, preferredEdge: .minY)
     }
 
-    // MARK: - Window Delegate & Conditional Auto-Copy
+    // MARK: - Window Delegate, Auto-Save Sync & Conditional Auto-Copy
 
     func windowDidResignKey(_ notification: Notification) {
         autoRecopyIfStillOwner()
+        syncAutoSavedFileIfNeeded()
     }
 
     func windowWillClose(_ notification: Notification) {
+        isWindowClosed = true
+        ocrRequestCounter &+= 1
         scrollView?.canvasView.commitActiveTextIfNeeded()
         autoRecopyIfStillOwner()
+        syncAutoSavedFileIfNeeded()
         onVisibilityChanged?(false)
         onClosed?(self)
+    }
+
+    private func syncAutoSavedFileIfNeeded(preRendered: CGImage? = nil) {
+        guard state.hasUnsyncedAutoSaveEdits,
+              let url = state.autoSavedURL,
+              let doc = scrollView?.canvasView.document,
+              let rendered = preRendered ?? currentFlattenedImage()
+        else {
+            return
+        }
+        state.hasUnsyncedAutoSaveEdits = false
+        autoSaveStore.overwriteAutoSavedFile(at: url, with: rendered, scaleFactor: doc.scaleFactor)
     }
 
     private func autoRecopyIfStillOwner() {
@@ -1653,6 +1993,7 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
             scaleFactor: doc.scaleFactor,
             downscaleTo1x: settings.copyAt1x
         )
+        guard receipt.writeSucceeded else { return }
         state.lastWriteChangeCount = receipt.changeCount
         state.isDirtySinceLastCopy = false
         state.copiedBadgeText = settings.copyAt1x ? "Copied (1×) ✓" : "Copied ✓"
@@ -1665,12 +2006,26 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
         if tool.isShapeOrCallout {
             state.lastShapeTool = tool
         }
+        switch tool {
+        case .crop, .cutOutHorizontal, .cutOutVertical, .liveText:
+            break
+        default:
+            settings.lastEditorToolRaw = tool.rawValue
+        }
         scrollView?.canvasView.activeTool = tool
         applyToolSettingsToCanvas()
         updateContextualPillVisibility()
     }
 
     private func applyToolSettingsToCanvas() {
+        settings.lastStrokeColor = state.strokeColor
+        settings.lastHighlighterColor = state.highlighterColor
+        settings.lastStrokeWidthPt = state.strokeWidthPt
+        settings.lastHighlighterWidthPt = state.highlighterWidthPt
+        settings.lastTextFontSizePt = state.textFontSizePt
+        settings.lastShapeFilled = state.shapeFilled
+        settings.lastTextHasBackdrop = state.textHasBackdrop
+
         guard let canvas = scrollView?.canvasView else { return }
         canvas.strokeColor = state.strokeColor
         canvas.highlighterColor = state.highlighterColor
@@ -1682,11 +2037,12 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
     }
 
     private func currentFlattenedImage() -> CGImage? {
-        guard let canvas = scrollView?.canvasView, let doc = canvas.document else { return nil }
-        if canvas.activeTool == .crop {
-            return DocumentRenderer.render(doc)
-        }
-        return canvas.renderedComposite ?? DocumentRenderer.render(doc)
+        scrollView?.canvasView.renderExportImage()
+    }
+
+    private func syncUndoButtonStates() {
+        state.canUndo = window?.undoManager?.canUndo ?? false
+        state.canRedo = window?.undoManager?.canRedo ?? false
     }
 
     private func syncStateFromCanvas(isUserEdit: Bool) {
@@ -1703,16 +2059,23 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
         state.contentHeight = Int(contentSize.height)
         state.scaleFactor = doc.scaleFactor
         state.backdrop = doc.backdrop
-        state.canUndo = window?.undoManager?.canUndo ?? false
-        state.canRedo = window?.undoManager?.canRedo ?? false
+        syncUndoButtonStates()
         if isUserEdit {
             state.isDirtySinceLastCopy = true
+            if state.autoSavedURL != nil {
+                state.hasUnsyncedAutoSaveEdits = true
+            }
             state.copiedBadgeText = "Edited · ⌘C"
         }
     }
 
     private func loadRecentThumbnails() {
-        for entry in autoSaveStore.recents.prefix(5) where state.recentThumbnails[entry.fileURL] == nil {
+        let topEntries = Array(autoSaveStore.recents.prefix(5))
+        let activeURLs = Set(topEntries.map(\.fileURL))
+        for cachedURL in Array(state.recentThumbnails.keys) where !activeURLs.contains(cachedURL) {
+            state.recentThumbnails.removeValue(forKey: cachedURL)
+        }
+        for entry in topEntries where state.recentThumbnails[entry.fileURL] == nil {
             let url = entry.fileURL
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let opts: [CFString: Any] = [
@@ -1731,12 +2094,18 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
     }
 
     private func showAndActivate() {
-        onVisibilityChanged?(true)
         guard let window else { return }
+        // Order window front BEFORE notifying visibility so `window.isVisible` is true and
+        // AppDelegate immediately promotes the app from `.accessory` to `.regular` (Dock/Cmd-Tab/menu bar).
         window.makeKeyAndOrderFront(nil)
-        DispatchQueue.main.async {
+        onVisibilityChanged?(true)
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let window else { return }
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
+            if let canvas = self?.scrollView?.canvasView, self?.state.hasDocument == true {
+                window.makeFirstResponder(canvas)
+            }
         }
     }
 
@@ -1749,7 +2118,7 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        win.minSize = NSSize(width: 660, height: 420)
+        win.minSize = NSSize(width: 720, height: 440)
         win.title = "Snipping Tool"
         win.titlebarAppearsTransparent = false
         win.tabbingMode = .preferred
@@ -1772,8 +2141,6 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
                 onScreenColorSampler: { [weak self] in self?.launchScreenColorSampler() },
                 onUndo: { [weak self] in self?.performUndo() },
                 onRedo: { [weak self] in self?.performRedo() },
-                onZoomTo: { [weak self] factor in self?.scrollView?.setZoom(CGFloat(factor)) },
-                onZoomFit: { [weak self] in self?.zoomToFit() },
                 onSelectBackdrop: { [weak self] preset in
                     self?.state.backdrop = preset
                     self?.scrollView?.canvasView.setBackdrop(preset)
@@ -1796,6 +2163,7 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
                     guard let self else { return }
                     self.state.resizeWidthInput = "\(self.state.contentWidth)"
                     self.state.resizeHeightInput = "\(self.state.contentHeight)"
+                    self.state.resizeError = nil
                     self.state.showResizePopover = true
                 },
                 onOpenLibrary: { [weak self] in self?.onOpenLibrary?() },
@@ -1861,11 +2229,9 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
                 onSelectCropSubTool: { [weak self] tool in self?.selectTool(tool) },
                 onApplyCrop: { [weak self] in
                     self?.scrollView?.canvasView.applyCrop()
-                    self?.selectTool(.select)
                 },
                 onCancelCrop: { [weak self] in
                     self?.scrollView?.canvasView.cancelCropSession()
-                    self?.selectTool(.select)
                 }
             )
         )
@@ -1900,14 +2266,17 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
             rootView: Win11StatusFooterView(
                 state: state,
                 onApplyResize: { [weak self] w, h in self?.applyResize(width: w, height: h) },
+                onZoomTo: { [weak self] factor in self?.scrollView?.setZoom(CGFloat(factor)) },
+                onZoomFit: { [weak self] in self?.zoomToFit() },
                 onRevealFile: { [weak self] in
                     if let url = self?.state.autoSavedURL {
                         NSWorkspace.shared.activateFileViewerSelecting([url])
                     }
                 },
                 dragImageProvider: { [weak self] in
-                    guard let self,
-                          let img = self.currentFlattenedImage(),
+                    guard let self else { return nil }
+                    self.scrollView?.canvasView.commitActiveTextIfNeeded()
+                    guard let img = self.currentFlattenedImage(),
                           let doc = self.scrollView?.canvasView.document
                     else { return nil }
                     return (img, doc.scaleFactor, doc.createdAt)
@@ -1960,8 +2329,26 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
         ])
 
         win.contentView = root
+        win.initialFirstResponder = sv.canvasView
         win.center()
         self.window = win
+
+        // Observe UndoManager notifications so Undo/Redo toolbar enabled states never lag by one step.
+        if let um = win.undoManager {
+            let names: [Notification.Name] = [
+                .NSUndoManagerDidUndoChange,
+                .NSUndoManagerDidRedoChange,
+                .NSUndoManagerDidCloseUndoGroup,
+            ]
+            for name in names {
+                let token = NotificationCenter.default.addObserver(forName: name, object: um, queue: .main) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.syncUndoButtonStates()
+                    }
+                }
+                undoObservers.append(token)
+            }
+        }
     }
 
     private func updateContextualPillVisibility() {

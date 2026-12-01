@@ -6,7 +6,8 @@ import SnipCore
 import UniformTypeIdentifiers
 
 struct RecentSnipEntry: Identifiable, Equatable, Sendable {
-    let id: UUID
+    /// Stable path-based identity so SwiftUI grids don't tear down & rebuild on every refresh.
+    var id: String { fileURL.path }
     let fileURL: URL
     let pixelWidth: Int
     let pixelHeight: Int
@@ -42,13 +43,16 @@ enum ExportImageFormat: String, CaseIterable {
 
 @Observable
 final class AutoSaveStore {
-    static let maxRecents = 20
+    static let maxRecents = 120
 
     private let settings: SettingsStore
     private let fileIOQueue = DispatchQueue(label: "com.kmedved.SnippingTool.autosave", qos: .utility)
+    /// Synchronously reserved destination paths so rapid back-to-back auto-saves in the same second never collide.
+    private var reservedPaths: Set<String> = []
     private(set) var recents: [RecentSnipEntry] = []
 
     var onRecentsChanged: (() -> Void)?
+    var onFileOverwritten: ((URL) -> Void)?
 
     init(settings: SettingsStore) {
         self.settings = settings
@@ -90,7 +94,6 @@ final class AutoSaveStore {
                 }
             }
             loaded.append(RecentSnipEntry(
-                id: UUID(),
                 fileURL: url,
                 pixelWidth: w,
                 pixelHeight: h,
@@ -102,51 +105,110 @@ final class AutoSaveStore {
         onRecentsChanged?()
     }
 
-    /// Atomically saves a flattened PNG to the configured auto-save folder (if enabled)
-    /// and prepends it to `recents`.
-    func autoSaveIfEnabled(
+    /// Synchronously reserves a unique PNG destination URL in the auto-save folder (if enabled)
+    /// and writes the image asynchronously without blocking the UI.
+    @discardableResult
+    func reserveAndAutoSaveInBackground(
         image: CGImage,
         scaleFactor: CGFloat,
         createdAt: Date = Date()
-    ) async -> URL? {
+    ) -> URL? {
         guard settings.autoSaveEnabled else { return nil }
         let folder = settings.autoSaveFolderURL
         let filename = Self.makeTimestampFilename(for: createdAt, ext: "png")
-        let destURL = Self.uniqueURL(in: folder, preferredFilename: filename)
+        let destURL = reserveUniqueURL(in: folder, preferredFilename: filename)
 
-        let saved: Bool = await withCheckedContinuation { continuation in
-            fileIOQueue.async {
-                guard let pngData = ImageEncoder.encodePNG(image, scaleFactor: scaleFactor) else {
-                    continuation.resume(returning: false)
-                    return
-                }
+        fileIOQueue.async { [weak self] in
+            let ok: Bool
+            if let pngData = ImageEncoder.encodePNG(image, scaleFactor: scaleFactor) {
                 do {
                     try ImageEncoder.writeAtomically(pngData, to: destURL)
-                    continuation.resume(returning: true)
+                    ok = true
                 } catch {
                     fputs("[SnippingTool] Auto-save failed: \(error.localizedDescription)\n", stderr)
-                    continuation.resume(returning: false)
+                    ok = false
                 }
+            } else {
+                ok = false
+            }
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.reservedPaths.remove(destURL.path)
+                guard ok else { return }
+                self.upsertRecent(
+                    RecentSnipEntry(
+                        fileURL: destURL,
+                        pixelWidth: image.width,
+                        pixelHeight: image.height,
+                        scaleFactor: scaleFactor,
+                        createdAt: createdAt
+                    )
+                )
             }
         }
+        return destURL
+    }
 
-        guard saved else { return nil }
+    /// Atomically updates an existing auto-saved file with the latest edited/redacted composite
+    /// so redacted secrets never survive on disk in ~/Pictures/Screenshots or the Library.
+    func overwriteAutoSavedFile(
+        at url: URL,
+        with image: CGImage,
+        scaleFactor: CGFloat
+    ) {
+        let width = image.width
+        let height = image.height
+        fileIOQueue.async { [weak self] in
+            guard let pngData = ImageEncoder.encodePNG(image, scaleFactor: scaleFactor) else { return }
+            do {
+                try ImageEncoder.writeAtomically(pngData, to: url)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.upsertRecent(
+                        RecentSnipEntry(
+                            fileURL: url,
+                            pixelWidth: width,
+                            pixelHeight: height,
+                            scaleFactor: scaleFactor,
+                            createdAt: Date()
+                        )
+                    )
+                    self.onFileOverwritten?(url)
+                }
+            } catch {
+                fputs("[SnippingTool] Failed to update auto-saved file with edits: \(error.localizedDescription)\n", stderr)
+            }
+        }
+    }
 
-        let entry = RecentSnipEntry(
-            id: UUID(),
-            fileURL: destURL,
-            pixelWidth: image.width,
-            pixelHeight: image.height,
-            scaleFactor: scaleFactor,
-            createdAt: createdAt
-        )
-        recents.removeAll { $0.fileURL == destURL }
+    private func upsertRecent(_ entry: RecentSnipEntry) {
+        recents.removeAll { $0.fileURL == entry.fileURL }
         recents.insert(entry, at: 0)
         if recents.count > Self.maxRecents {
             recents = Array(recents.prefix(Self.maxRecents))
         }
         onRecentsChanged?()
-        return destURL
+    }
+
+    private func reserveUniqueURL(in directory: URL, preferredFilename: String) -> URL {
+        let baseURL = directory.appendingPathComponent(preferredFilename)
+        if !reservedPaths.contains(baseURL.path) && !FileManager.default.fileExists(atPath: baseURL.path) {
+            reservedPaths.insert(baseURL.path)
+            return baseURL
+        }
+        let stem = baseURL.deletingPathExtension().lastPathComponent
+        let ext = baseURL.pathExtension
+        for idx in 2...999 {
+            let candidate = directory.appendingPathComponent("\(stem) (\(idx)).\(ext)")
+            if !reservedPaths.contains(candidate.path) && !FileManager.default.fileExists(atPath: candidate.path) {
+                reservedPaths.insert(candidate.path)
+                return candidate
+            }
+        }
+        let fallback = directory.appendingPathComponent("\(stem)-\(UUID().uuidString.prefix(6)).\(ext)")
+        reservedPaths.insert(fallback.path)
+        return fallback
     }
 
     /// Presents an NSSavePanel with PNG/JPEG/TIFF format picker and atomically saves the flattened image.
@@ -182,17 +244,13 @@ final class AutoSaveStore {
         accessory.frame = NSRect(x: 0, y: 0, width: 220, height: 38)
         panel.accessoryView = accessory
 
+        // Ensure the app is active when Save As is opened from a non-activating toast panel.
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+
         // Keep bridge alive during modal run.
-        let response: NSApplication.ModalResponse
-        if let window {
-            response = withExtendedLifetime(formatBridge) {
-                panel.runModal()
-            }
-            _ = window
-        } else {
-            response = withExtendedLifetime(formatBridge) {
-                panel.runModal()
-            }
+        let response: NSApplication.ModalResponse = withExtendedLifetime(formatBridge) {
+            panel.runModal()
         }
 
         guard response == .OK, let url = panel.url else { return nil }
@@ -225,22 +283,6 @@ final class AutoSaveStore {
         fmt.locale = Locale(identifier: "en_US_POSIX")
         fmt.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
         return "Snip \(fmt.string(from: date)).\(ext)"
-    }
-
-    private static func uniqueURL(in directory: URL, preferredFilename: String) -> URL {
-        let baseURL = directory.appendingPathComponent(preferredFilename)
-        if !FileManager.default.fileExists(atPath: baseURL.path) {
-            return baseURL
-        }
-        let stem = baseURL.deletingPathExtension().lastPathComponent
-        let ext = baseURL.pathExtension
-        for idx in 2...999 {
-            let candidate = directory.appendingPathComponent("\(stem) (\(idx)).\(ext)")
-            if !FileManager.default.fileExists(atPath: candidate.path) {
-                return candidate
-            }
-        }
-        return directory.appendingPathComponent("\(stem)-\(UUID().uuidString.prefix(6)).\(ext)")
     }
 }
 

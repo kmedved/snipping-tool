@@ -78,24 +78,46 @@ public enum ImageTransforms {
     }
 
     /// Appends `addition` next to or below `primary` with a clean gap for before/after comparisons.
+    /// Automatically normalizes `addition` to `primaryScale` when combining captures from mixed-DPI displays.
     public static func composite(
         primary: CGImage,
         addition: CGImage,
         direction: CompositeDirection,
         gapPx: Int = 16,
-        backgroundColor: SRGBColor = SRGBColor(r: 0.12, g: 0.12, b: 0.14, a: 1.0)
+        backgroundColor: SRGBColor = SRGBColor(r: 0.12, g: 0.12, b: 0.14, a: 1.0),
+        primaryScale: CGFloat = 1.0,
+        additionScale: CGFloat = 1.0
     ) -> CGImage? {
+        let normalizedAddition: CGImage
+        let ratio = max(0.25, min(4.0, primaryScale / max(0.5, additionScale)))
+        if abs(ratio - 1.0) > 0.05 {
+            let scaledW = max(1, Int((CGFloat(addition.width) * ratio).rounded()))
+            let scaledH = max(1, Int((CGFloat(addition.height) * ratio).rounded()))
+            normalizedAddition = ImageEncoder.resize(addition, width: scaledW, height: scaledH) ?? addition
+        } else {
+            normalizedAddition = addition
+        }
+
+        let safeGap = max(0, gapPx)
         let outW: Int
         let outH: Int
         switch direction {
         case .right:
-            outW = primary.width + gapPx + addition.width
-            outH = max(primary.height, addition.height)
+            let (sumW, ovW) = primary.width.addingReportingOverflow(safeGap)
+            guard !ovW else { return nil }
+            let (finalW, ovW2) = sumW.addingReportingOverflow(normalizedAddition.width)
+            guard !ovW2 else { return nil }
+            outW = finalW
+            outH = max(primary.height, normalizedAddition.height)
         case .below:
-            outW = max(primary.width, addition.width)
-            outH = primary.height + gapPx + addition.height
+            outW = max(primary.width, normalizedAddition.width)
+            let (sumH, ovH) = primary.height.addingReportingOverflow(safeGap)
+            guard !ovH else { return nil }
+            let (finalH, ovH2) = sumH.addingReportingOverflow(normalizedAddition.height)
+            guard !ovH2 else { return nil }
+            outH = finalH
         }
-        guard outW > 0, outH > 0 else { return nil }
+        guard ImageEncoder.isSafeBitmapSize(width: outW, height: outH) else { return nil }
 
         let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
         guard let ctx = CGContext(
@@ -116,10 +138,10 @@ public enum ImageTransforms {
         case .right:
             // Top-align both images (CG origin is bottom-left)
             ctx.draw(primary, in: CGRect(x: 0, y: outH - primary.height, width: primary.width, height: primary.height))
-            ctx.draw(addition, in: CGRect(x: primary.width + gapPx, y: outH - addition.height, width: addition.width, height: addition.height))
+            ctx.draw(normalizedAddition, in: CGRect(x: primary.width + safeGap, y: outH - normalizedAddition.height, width: normalizedAddition.width, height: normalizedAddition.height))
         case .below:
             ctx.draw(primary, in: CGRect(x: 0, y: outH - primary.height, width: primary.width, height: primary.height))
-            ctx.draw(addition, in: CGRect(x: 0, y: 0, width: addition.width, height: addition.height))
+            ctx.draw(normalizedAddition, in: CGRect(x: 0, y: 0, width: normalizedAddition.width, height: normalizedAddition.height))
         }
         return ctx.makeImage()
     }

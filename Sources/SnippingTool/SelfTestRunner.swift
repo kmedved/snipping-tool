@@ -35,6 +35,7 @@ struct SelfTestReport: Codable {
     let ocrTranscriptMatched: Bool
     let quickRedactDetectedCount: Int
     let redactedTextRemovedFromOCR: Bool
+    let canvasInteractiveProbesPassed: Bool
     let notes: [String]
 }
 
@@ -82,6 +83,7 @@ final class SelfTestRunner {
                 ocrTranscriptMatched: false,
                 quickRedactDetectedCount: 0,
                 redactedTextRemovedFromOCR: false,
+                canvasInteractiveProbesPassed: false,
                 notes: ["CGPreflightScreenCaptureAccess() returned false. Grant Screen Recording to Snipping Tool in System Settings and re-run."]
             )
             writeReport(report)
@@ -117,11 +119,13 @@ final class SelfTestRunner {
                 backing: .buffered,
                 defer: false
             )
-            patternWindow.level = .floating
+            // Raise test pattern panel to `.screenSaver` level so no desktop window can occlude it.
+            patternWindow.level = .screenSaver
             patternWindow.isOpaque = true
             patternWindow.hasShadow = false
             patternWindow.backgroundColor = .clear
             patternWindow.animationBehavior = .none
+            patternWindow.isReleasedWhenClosed = false
             patternWindow.setFrame(patternAppKitRect, display: false)
 
             let patternView = NSView(frame: CGRect(origin: .zero, size: patternAppKitRect.size))
@@ -160,11 +164,14 @@ final class SelfTestRunner {
             }
             let patternDiff = ImageEncoder.compareImages(groundTruth, capturedPatternSRGB, tolerance: 2)
 
-            // Save ONLY our own synthetic pattern images (never desktop content).
+            // Save synthetic pattern artifacts ONLY after verifying they match our generated ground truth
+            // (so an unexpected occlusion can never write real desktop pixels to disk).
             if let gtPNG = ImageEncoder.encodePNG(groundTruth, scaleFactor: primary.scaleFactor) {
                 try? ImageEncoder.writeAtomically(gtPNG, to: outDir.appendingPathComponent("ground_truth.png"))
             }
-            if let capPNG = ImageEncoder.encodePNG(capturedPatternSRGB, scaleFactor: primary.scaleFactor) {
+            if patternDiff.dimensionsMatch && patternDiff.maxChannelDelta <= 3,
+               let capPNG = ImageEncoder.encodePNG(capturedPatternSRGB, scaleFactor: primary.scaleFactor)
+            {
                 try? ImageEncoder.writeAtomically(capPNG, to: outDir.appendingPathComponent("captured_pattern.png"))
             }
 
@@ -186,10 +193,13 @@ final class SelfTestRunner {
             else {
                 throw NSError(domain: "SelfTest", code: 3, userInfo: [NSLocalizedDescriptionKey: "Failed to crop pattern through overlay"])
             }
-            if let ovPNG = ImageEncoder.encodePNG(overlayCropSRGB, scaleFactor: primary.scaleFactor) {
+            let overlayDiff = ImageEncoder.compareImages(capturedPatternSRGB, overlayCropSRGB, tolerance: 1)
+            if patternDiff.dimensionsMatch && patternDiff.maxChannelDelta <= 3 &&
+               overlayDiff.dimensionsMatch && overlayDiff.maxChannelDelta <= 1,
+               let ovPNG = ImageEncoder.encodePNG(overlayCropSRGB, scaleFactor: primary.scaleFactor)
+            {
                 try? ImageEncoder.writeAtomically(ovPNG, to: outDir.appendingPathComponent("overlay_pattern.png"))
             }
-            let overlayDiff = ImageEncoder.compareImages(capturedPatternSRGB, overlayCropSRGB, tolerance: 1)
 
             // 5. Private named pasteboard round-trip test (never touches user clipboard or triggers prompt).
             let pbName = NSPasteboard.Name("com.kmedved.SnippingTool.selftest.\(UUID().uuidString)")
@@ -262,6 +272,12 @@ final class SelfTestRunner {
                 }
             }
 
+            // 6b. Interactive synthetic mouse/keyboard probes on the real `EditorCanvasDocumentView`
+            //     (catches Swift exclusivity traps, crop-cancel stale exports, Option-drag runaway,
+            //      render-order hit-testing, and eraser privacy protection in the actual release binary).
+            let (canvasProbesOK, probeNotes) = runInteractiveCanvasProbes()
+            notes.append(contentsOf: probeNotes)
+
             // 7. Capture Snipping Tool's own redesigned Editor window (synthetic content only) for visual QA.
             let previewSettings = SettingsStore()
             let previewAutoSave = AutoSaveStore(settings: previewSettings)
@@ -312,7 +328,8 @@ final class SelfTestRunner {
                 (pbDiff?.maxChannelDelta == 0) &&
                 ocrMatched &&
                 quickRedactCount >= 1 &&
-                redactedRemoved
+                redactedRemoved &&
+                canvasProbesOK
 
             if !pngDeclaredPrimary {
                 notes.append("Primary pasteboard type was not public.png: \(pbTypes)")
@@ -364,6 +381,7 @@ final class SelfTestRunner {
                 ocrTranscriptMatched: ocrMatched,
                 quickRedactDetectedCount: quickRedactCount,
                 redactedTextRemovedFromOCR: redactedRemoved,
+                canvasInteractiveProbesPassed: canvasProbesOK,
                 notes: notes
             )
             writeReport(report)
@@ -396,12 +414,145 @@ final class SelfTestRunner {
                 ocrTranscriptMatched: false,
                 quickRedactDetectedCount: 0,
                 redactedTextRemovedFromOCR: false,
+                canvasInteractiveProbesPassed: false,
                 notes: notes
             )
             writeReport(report)
         }
 
         NSApp.terminate(nil)
+    }
+
+    /// Drives the real `EditorCanvasDocumentView` with synthetic `NSEvent`s (no visible window needed)
+    /// to verify every interactive markup tool, Crop cancel/export, Option-drag center mirroring,
+    /// render-order hit-testing, and eraser privacy protection in the signed release binary.
+    private func runInteractiveCanvasProbes() -> (Bool, [String]) {
+        var failures: [String] = []
+        guard let base = ImageEncoder.makeTestPatternImage(width: 800, height: 600) else {
+            return (false, ["Canvas probe: failed to allocate synthetic base image"])
+        }
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: 700),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: true
+        )
+        win.isReleasedWhenClosed = false
+        let canvas = EditorCanvasDocumentView(frame: .zero)
+        win.contentView?.addSubview(canvas)
+        canvas.loadDocument(SnipDocument(baseImage: base, scaleFactor: 2.0, captureMode: .rectangle))
+
+        func mouseEv(_ type: NSEvent.EventType, _ pt: CGPoint, mods: NSEvent.ModifierFlags = []) -> NSEvent {
+            NSEvent.mouseEvent(
+                with: type,
+                location: canvas.convert(pt, to: nil),
+                modifierFlags: mods,
+                timestamp: 0,
+                windowNumber: win.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1
+            )!
+        }
+
+        // 1. Commit EVERY markup tool via real mouseDown/Dragged/Up (verifies zero exclusivity traps).
+        let dragTools: [EditorTool] = [.pen, .highlighter, .arrow, .line, .rectangle, .ellipse, .pixelate, .spotlight, .redact, .magnifier]
+        for (idx, tool) in dragTools.enumerated() {
+            canvas.activeTool = tool
+            let y = CGFloat(30 + idx * 20)
+            canvas.mouseDown(with: mouseEv(.leftMouseDown, CGPoint(x: 40, y: y)))
+            canvas.mouseDragged(with: mouseEv(.leftMouseDragged, CGPoint(x: 120, y: y + 25)))
+            canvas.mouseUp(with: mouseEv(.leftMouseUp, CGPoint(x: 120, y: y + 25)))
+        }
+        // Step counter click
+        canvas.activeTool = .counter
+        canvas.mouseDown(with: mouseEv(.leftMouseDown, CGPoint(x: 200, y: 50)))
+        canvas.mouseUp(with: mouseEv(.leftMouseUp, CGPoint(x: 200, y: 50)))
+        // Text commit
+        canvas.activeTool = .text
+        canvas.mouseDown(with: mouseEv(.leftMouseDown, CGPoint(x: 220, y: 80)))
+        if let tv = canvas.subviews.compactMap({ $0 as? NSTextView }).first {
+            tv.string = "Hello Probe"
+        }
+        canvas.commitActiveTextIfNeeded()
+
+        let committedCount = canvas.document?.annotations.count ?? 0
+        if committedCount != dragTools.count + 2 {
+            failures.append("Canvas probe: expected \(dragTools.count + 2) committed annotations, got \(committedCount)")
+        }
+
+        // 2. Erase All Ink must protect BOTH `.redact` and `.pixelate`.
+        canvas.eraseAllInkAndShapes()
+        let remainingAfterErase = canvas.document?.annotations ?? []
+        let hasRedact = remainingAfterErase.contains { if case .redact = $0 { return true }; return false }
+        let hasPixelate = remainingAfterErase.contains { if case .pixelate = $0 { return true }; return false }
+        if remainingAfterErase.count != 2 || !hasRedact || !hasPixelate {
+            failures.append("Canvas probe: eraseAllInk did not preserve exactly redact+pixelate (remaining=\(remainingAfterErase.count))")
+        }
+
+        // 3. Crop cancel with active crop + backdrop must NEVER export uncropped or backdrop-less image.
+        let croppedDoc = SnipDocument(
+            baseImage: base,
+            scaleFactor: 2.0,
+            captureMode: .rectangle,
+            cropRect: SnipPixelRect(x: 100, y: 50, width: 200, height: 100),
+            backdrop: .ocean
+        )
+        canvas.loadDocument(croppedDoc)
+        let expectedCroppedW = Int(croppedDoc.pixelSize.width.rounded())
+        let expectedCroppedH = Int(croppedDoc.pixelSize.height.rounded())
+        canvas.activeTool = .crop
+        canvas.cancelCropSession()
+        if let exported = canvas.renderExportImage() {
+            if exported.width != expectedCroppedW || exported.height != expectedCroppedH {
+                failures.append("Canvas probe: crop cancel exported \(exported.width)x\(exported.height), want \(expectedCroppedW)x\(expectedCroppedH)")
+            }
+        } else {
+            failures.append("Canvas probe: renderExportImage returned nil after crop cancel")
+        }
+
+        // 4. Option-drag (draw from center) over 8 steps must NOT run away exponentially.
+        canvas.loadDocument(SnipDocument(baseImage: base, scaleFactor: 2.0, captureMode: .rectangle))
+        canvas.activeTool = .rectangle
+        let anchorPt = CGPoint(x: 200, y: 150) // 400, 300 px at 2x
+        canvas.mouseDown(with: mouseEv(.leftMouseDown, anchorPt, mods: [.option]))
+        for step in 1...8 {
+            let cur = CGPoint(x: anchorPt.x + CGFloat(step * 5), y: anchorPt.y + CGFloat(step * 3))
+            canvas.mouseDragged(with: mouseEv(.leftMouseDragged, cur, mods: [.option]))
+        }
+        let endPt = CGPoint(x: anchorPt.x + 40, y: anchorPt.y + 24) // +80, +48 px
+        canvas.mouseUp(with: mouseEv(.leftMouseUp, endPt, mods: [.option]))
+        if case .shape(_, .rectangle, let s, let e, _, _, _)? = canvas.document?.annotations.last {
+            if abs(s.x - 320) > 1 || abs(s.y - 252) > 1 || abs(e.x - 480) > 1 || abs(e.y - 348) > 1 {
+                failures.append("Canvas probe: Option-drag runaway start=\(s) end=\(e), expected (320,252)->(480,348)")
+            }
+        } else {
+            failures.append("Canvas probe: Option-drag did not commit rectangle")
+        }
+
+        // 5. Render-order hit-testing: arrow drawn BEFORE overlapping spotlight must still be selected on click.
+        let arrowID = UUID()
+        let spotlightID = UUID()
+        let layerDoc = SnipDocument(
+            baseImage: base,
+            scaleFactor: 2.0,
+            captureMode: .rectangle,
+            annotations: [
+                .shape(id: arrowID, kind: .arrow, start: CGPoint(x: 100, y: 100), end: CGPoint(x: 300, y: 100), color: .red, lineWidthPx: 8, filled: false),
+                .spotlight(id: spotlightID, rect: CGRect(x: 80, y: 60, width: 260, height: 100)),
+            ]
+        )
+        canvas.loadDocument(layerDoc)
+        canvas.activeTool = .select
+        canvas.mouseDown(with: mouseEv(.leftMouseDown, CGPoint(x: 100, y: 50))) // (200, 100) px = midpoint of arrow
+        canvas.mouseUp(with: mouseEv(.leftMouseUp, CGPoint(x: 100, y: 50)))
+        if canvas.selectedAnnotationID != arrowID {
+            failures.append("Canvas probe: hit-test selected \(String(describing: canvas.selectedAnnotationID)) instead of arrow \(arrowID)")
+        }
+
+        win.close()
+        return (failures.isEmpty, failures)
     }
 
     private func writeReport(_ report: SelfTestReport) {

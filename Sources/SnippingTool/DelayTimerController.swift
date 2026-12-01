@@ -65,6 +65,7 @@ private final class NonActivatingCountdownPanel: NSPanel {
         hidesOnDeactivate = false
         animationBehavior = .none
         isReleasedWhenClosed = false
+        allowsToolTipsWhenApplicationIsInactive = true
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
     }
 
@@ -119,6 +120,7 @@ final class DelayTimerController {
                 }
             }
             if Task.isCancelled { return }
+            self.countdownTask = nil
             self.cleanupUI()
             onTick(0)
             onComplete()
