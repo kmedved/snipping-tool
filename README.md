@@ -11,6 +11,7 @@ A fast, native macOS Swift (AppKit + SwiftUI + ScreenCaptureKit + VisionKit) imp
 - **Windows 11 Smart Features:** One-click **Copy Text** (`VisionKit.ImageAnalyzer`), interactive **Live Text** overlay (`ImageAnalysisOverlayView`), one-click **Quick Redact** (auto-detects & blacks out emails, phone numbers, and URLs via `Vision` + `NSDataDetector`), and **Eyedropper** (in-snip pixel sampler + system-wide `NSColorSampler`).
 
 ## Shortcuts
+- **Menu bar icon:** **Left-click** starts snipping immediately · **Right-click** (or `⌃`-click) opens the menu (Mode, Delay, Recents, Window, Settings, Quit)
 - **`⌘⇧2`** (default, customizable in Settings): Start snip / cancel active overlay or delay timer
 - **Inside Overlay:** `1` Rectangle · `2` Freeform · `3` Window · `4` Full Screen · `Space` toggle Rect/Window (or hold while dragging to move marquee) · `⌥`-click in Window mode for isolated window · `Esc` or right-click to cancel
 - **Editor:** `⌘N` New Snip · `⌘T` New Tab · `⌘C` Copy · `⌥⌘C` Copy at 1× · `⌘S` Save As (PNG/JPEG/TIFF) · `⌘Z` / `⇧⌘Z` Undo/Redo · `⌘+`/`⌘-`/`⌘0`/`⌘1` Zoom

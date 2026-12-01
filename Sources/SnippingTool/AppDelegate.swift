@@ -81,8 +81,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !captureEngine.hasScreenRecordingPermission {
             onboardingController.show()
-        } else {
-            editorManager.showEmptyOrCurrent()
+        } else if !flag {
+            // Clicking the Dock icon / opening from Spotlight with no open editor jumps straight into snipping mode.
+            triggerSnip(fromOwnWindow: false)
         }
         return true
     }
@@ -122,6 +123,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotkeyManager.register(combo: settings.hotkey) { [weak self] in
             self?.triggerSnip(fromOwnWindow: false)
         }
+        statusItem?.button?.toolTip = "Click to snip (\(settings.hotkey.displayString)) · Right-click for menu"
     }
 
     // MARK: - Status Bar Menu
@@ -129,12 +131,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         updateStatusItemAppearance(button: item.button, countdown: 0)
+        if let button = item.button {
+            button.target = self
+            button.action = #selector(statusItemClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.toolTip = "Click to snip (\(settings.hotkey.displayString)) · Right-click for menu"
+        }
 
         let menu = NSMenu()
         menu.delegate = self
-        item.menu = menu
         statusItem = item
         statusMenu = menu
+    }
+
+    @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        let isMenuClick = event?.type == .rightMouseUp
+            || (event?.modifierFlags.contains(.control) ?? false)
+            || (event?.modifierFlags.contains(.option) ?? false)
+
+        if isMenuClick {
+            guard let item = statusItem, let menu = statusMenu else { return }
+            item.menu = menu
+            item.button?.performClick(nil)
+            item.menu = nil
+        } else {
+            triggerSnip(fromOwnWindow: false)
+        }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        if menu === statusMenu {
+            statusItem?.menu = nil
+        }
     }
 
     private func updateStatusItemAppearance(button: NSStatusBarButton?, countdown: Int) {
