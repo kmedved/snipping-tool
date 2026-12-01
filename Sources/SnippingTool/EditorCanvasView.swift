@@ -15,11 +15,26 @@ enum EditorTool: String, CaseIterable {
     case line
     case rectangle
     case ellipse
+    case counter
+    case pixelate
+    case spotlight
+    case magnifier
     case text
     case redact
     case crop
+    case cutOutHorizontal
+    case cutOutVertical
     case liveText
     case eyedropper
+
+    var isShapeOrCallout: Bool {
+        switch self {
+        case .arrow, .line, .rectangle, .ellipse, .counter, .pixelate, .spotlight, .magnifier, .redact:
+            return true
+        default:
+            return false
+        }
+    }
 }
 
 /// Centered clip view so zoomed-out snips sit cleanly centered inside the NSScrollView.
@@ -39,8 +54,8 @@ private final class CenteredClipView: NSClipView {
 }
 
 /// Interactive AppKit document canvas using a single shared CoreGraphics renderer (`DocumentRenderer`),
-/// a live `CAShapeLayer` for active gestures, editing handles, in-place `NSTextView`, interactive Crop,
-/// and optional VisionKit `ImageAnalysisOverlayView` for Live Text mode.
+/// a live `CAShapeLayer` for active gestures, editing handles, in-place `NSTextView`, interactive Crop
+/// and Cut-Out strip tools, single-key Shottr tool shortcuts, Tab-to-copy-HEX, and VisionKit Live Text.
 final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
     private let checkerLayer = CALayer()
     private let compositeLayer = CALayer()
@@ -53,6 +68,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
     private var activeTextView: NSTextView?
     private var activeTextOriginPx: CGPoint?
     private var liveTextOverlayView: ImageAnalysisOverlayView?
+    private var lastHoveredViewPoint: CGPoint?
 
     private(set) var document: SnipDocument?
     private(set) var renderedComposite: CGImage?
@@ -67,7 +83,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             if activeTool == .crop {
                 beginCropSession()
             }
-            if activeTool != .select && activeTool != .arrow && activeTool != .line && activeTool != .rectangle && activeTool != .ellipse && activeTool != .text && activeTool != .redact {
+            if activeTool == .pen || activeTool == .highlighter || activeTool == .eraser || activeTool == .liveText || activeTool == .eyedropper || activeTool == .crop || activeTool == .cutOutHorizontal || activeTool == .cutOutVertical {
                 selectedAnnotationID = nil
             }
             updateLiveTextOverlayInteractivity()
@@ -84,13 +100,14 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
     var shapeFilled: Bool = false
     var textHasBackdrop: Bool = true
 
-    // Gesture state
     private enum ActiveDrag {
         case none
         case pen(points: [CGPoint])
         case highlighter(points: [CGPoint], start: CGPoint, blend: HighlighterBlendMode)
         case shape(kind: ShapeKind, start: CGPoint, current: CGPoint)
-        case redact(start: CGPoint, current: CGPoint)
+        case rectTool(tool: EditorTool, start: CGPoint, current: CGPoint)
+        case magnifier(center: CGPoint, radius: CGFloat)
+        case cutOut(isHorizontal: Bool, startPx: CGPoint, currentPx: CGPoint)
         case eraser(lastPx: CGPoint, erasedAny: Bool, beforeSnapshot: DocumentSnapshot)
         case moveAnnotation(id: UUID, original: Annotation, startPx: CGPoint, beforeSnapshot: DocumentSnapshot, moved: Bool)
         case resizeHandle(id: UUID, handle: ResizeHandle, original: Annotation, beforeSnapshot: DocumentSnapshot)
@@ -106,6 +123,8 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
     var onSelectionChanged: ((UUID?) -> Void)?
     var onCropStateChanged: ((Bool) -> Void)?
     var onEyedropperSampled: ((SRGBColor, String) -> Void)?
+    var onShortcutToolSelected: ((EditorTool) -> Void)?
+    var onEscapeEmptyPressed: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -119,9 +138,9 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
 
         checkerLayer.backgroundColor = Self.makeCheckerPatternColor().cgColor
         checkerLayer.shadowColor = NSColor.black.cgColor
-        checkerLayer.shadowOpacity = 0.25
-        checkerLayer.shadowRadius = 12
-        checkerLayer.shadowOffset = CGSize(width: 0, height: 3)
+        checkerLayer.shadowOpacity = 0.24
+        checkerLayer.shadowRadius = 14
+        checkerLayer.shadowOffset = CGSize(width: 0, height: 4)
         root.addSublayer(checkerLayer)
 
         compositeLayer.contentsGravity = .resize
@@ -155,6 +174,14 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
         root.addSublayer(cropBorderLayer)
 
         CATransaction.commit()
+
+        let tracking = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(tracking)
     }
 
     @available(*, unavailable)
@@ -166,10 +193,13 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
     // MARK: - Coordinate Conversion (View Points <-> SnipPixel Base Coordinates)
 
     private var currentCropOriginPx: CGPoint {
-        if activeTool == .crop {
-            return .zero
-        }
+        if activeTool == .crop { return .zero }
         return document?.cropRect?.rect.origin ?? .zero
+    }
+
+    private var backdropPadPx: CGFloat {
+        guard let doc = document, activeTool != .crop, doc.backdrop != .none else { return 0 }
+        return DocumentRenderer.backdropPaddingPx(forContentSize: doc.contentPixelSize, scaleFactor: doc.scaleFactor)
     }
 
     private var scaleFactor: CGFloat {
@@ -178,19 +208,28 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
 
     private func viewPointToSnipPixel(_ pt: CGPoint) -> CGPoint {
         let origin = currentCropOriginPx
-        return CGPoint(x: pt.x * scaleFactor + origin.x, y: pt.y * scaleFactor + origin.y)
+        let pad = backdropPadPx
+        return CGPoint(
+            x: pt.x * scaleFactor - pad + origin.x,
+            y: pt.y * scaleFactor - pad + origin.y
+        )
     }
 
     private func snipPixelToViewPoint(_ px: CGPoint) -> CGPoint {
         let origin = currentCropOriginPx
-        return CGPoint(x: (px.x - origin.x) / scaleFactor, y: (px.y - origin.y) / scaleFactor)
+        let pad = backdropPadPx
+        return CGPoint(
+            x: (px.x - origin.x + pad) / scaleFactor,
+            y: (px.y - origin.y + pad) / scaleFactor
+        )
     }
 
     private func snipPixelRectToViewRect(_ pxRect: CGRect) -> CGRect {
         let origin = currentCropOriginPx
+        let pad = backdropPadPx
         return CGRect(
-            x: (pxRect.minX - origin.x) / scaleFactor,
-            y: (pxRect.minY - origin.y) / scaleFactor,
+            x: (pxRect.minX - origin.x + pad) / scaleFactor,
+            y: (pxRect.minY - origin.y + pad) / scaleFactor,
             width: pxRect.width / scaleFactor,
             height: pxRect.height / scaleFactor
         )
@@ -221,10 +260,10 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             return
         }
 
-        // In Crop mode, render the uncropped base + annotations so the user can expand or adjust crop freely.
         var renderDoc = doc
         if activeTool == .crop {
             renderDoc.cropRect = nil
+            renderDoc.backdrop = .none
         }
 
         guard let rendered = DocumentRenderer.render(renderDoc) else { return }
@@ -255,26 +294,67 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
         onDocumentChanged?(isUserEdit)
     }
 
-    // MARK: - Undo / Redo Snapshot Management
+    // MARK: - Undo / Redo & Whole-Image Mutations
 
     private func commitSnapshotChange(from before: DocumentSnapshot, actionName: String) {
         guard let after = document?.snapshot, before != after else { return }
-        registerUndo(to: before, actionName: actionName)
+        registerSnapshotUndo(to: before, actionName: actionName)
         clearLiveTextAnalysis()
         rerenderComposite(isUserEdit: true)
     }
 
-    private func registerUndo(to targetSnapshot: DocumentSnapshot, actionName: String) {
+    private func registerSnapshotUndo(to targetSnapshot: DocumentSnapshot, actionName: String) {
         guard let um = window?.undoManager else { return }
         um.registerUndo(withTarget: self) { target in
             guard let current = target.document?.snapshot else { return }
             target.document?.snapshot = targetSnapshot
             target.selectedAnnotationID = nil
-            target.registerUndo(to: current, actionName: actionName)
+            target.registerSnapshotUndo(to: current, actionName: actionName)
             target.clearLiveTextAnalysis()
             target.rerenderComposite(isUserEdit: true)
         }
         um.setActionName(actionName)
+    }
+
+    /// Replaces the document's base image cleanly (used by Resize, Cut Out, and Add Capture/Composite)
+    /// while preserving full Undo/Redo back to the exact prior `SnipDocument` state.
+    func replaceWholeDocument(with newBaseImage: CGImage, newScaleFactor: CGFloat? = nil, actionName: String) {
+        guard let previousDoc = document else { return }
+        let updatedDoc = SnipDocument(
+            id: previousDoc.id,
+            baseImage: newBaseImage,
+            scaleFactor: newScaleFactor ?? previousDoc.scaleFactor,
+            captureMode: previousDoc.captureMode,
+            createdAt: previousDoc.createdAt,
+            annotations: [],
+            cropRect: nil,
+            backdrop: previousDoc.backdrop
+        )
+        registerFullDocumentUndo(to: previousDoc, actionName: actionName)
+        document = updatedDoc
+        selectedAnnotationID = nil
+        clearLiveTextAnalysis()
+        rerenderComposite(isUserEdit: true)
+    }
+
+    private func registerFullDocumentUndo(to previousDoc: SnipDocument, actionName: String) {
+        guard let um = window?.undoManager else { return }
+        um.registerUndo(withTarget: self) { target in
+            guard let current = target.document else { return }
+            target.document = previousDoc
+            target.selectedAnnotationID = nil
+            target.registerFullDocumentUndo(to: current, actionName: actionName)
+            target.clearLiveTextAnalysis()
+            target.rerenderComposite(isUserEdit: true)
+        }
+        um.setActionName(actionName)
+    }
+
+    func setBackdrop(_ preset: BackdropPreset) {
+        guard let doc = document, doc.backdrop != preset else { return }
+        let before = doc.snapshot
+        document?.backdrop = preset
+        commitSnapshotChange(from: before, actionName: "Backdrop")
     }
 
     func appendExternalAnnotations(_ newAnnotations: [Annotation], actionName: String) {
@@ -287,7 +367,6 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
     func eraseAllInkAndShapes() {
         guard let doc = document else { return }
         let before = doc.snapshot
-        // Never remove redactions with "Erase All Ink" — redactions must be deleted explicitly or via Undo.
         let kept = doc.annotations.filter { $0.isRedaction }
         guard kept.count != doc.annotations.count else { return }
         document?.annotations = kept
@@ -369,7 +448,6 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
 
         let border = CGMutablePath()
         border.addRect(cropView)
-        // Rule-of-thirds subtle guides + corner squares
         let handleSize: CGFloat = 8
         let corners = [
             CGPoint(x: cropView.minX, y: cropView.minY),
@@ -384,7 +462,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
         CATransaction.commit()
     }
 
-    // MARK: - Live Text Overlay (Phase 3 Integration)
+    // MARK: - Live Text Overlay
 
     func setLiveTextAnalysis(_ analysis: ImageAnalysis?) {
         if let analysis {
@@ -419,47 +497,99 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
         overlay.preferredInteractionTypes = enabled ? [.textSelection, .dataDetectors] : []
     }
 
-    // MARK: - Cursor & Keyboard Handling
+    // MARK: - Cursor & Keyboard Handling (Shottr Single-Key Shortcuts + Tab HEX Copy)
 
     override func resetCursorRects() {
         let cursor: NSCursor
         switch activeTool {
         case .select: cursor = .arrow
-        case .text: cursor = .iBeam
-        case .liveText: cursor = .iBeam
-        case .eyedropper, .pen, .highlighter, .eraser, .arrow, .line, .rectangle, .ellipse, .redact, .crop:
-            cursor = .crosshair
+        case .text, .liveText: cursor = .iBeam
+        case .cutOutHorizontal: cursor = .resizeUpDown
+        case .cutOutVertical: cursor = .resizeLeftRight
+        default: cursor = .crosshair
         }
         addCursorRect(bounds, cursor: cursor)
     }
 
+    override func mouseMoved(with event: NSEvent) {
+        lastHoveredViewPoint = convert(event.locationInWindow, from: nil)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        lastHoveredViewPoint = nil
+    }
+
     override func keyDown(with event: NSEvent) {
+        // Tab anywhere over canvas copies exact sRGB HEX pixel color under cursor (Shottr favorite!).
+        if event.keyCode == 48 {
+            if let pt = lastHoveredViewPoint {
+                sampleEyedropper(atViewPoint: pt)
+            }
+            return
+        }
+
         if activeTool == .crop {
-            if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter
+            if event.keyCode == 36 || event.keyCode == 76 {
                 applyCrop()
                 return
             }
-            if event.keyCode == 53 { // Escape
+            if event.keyCode == 53 {
                 cancelCropSession()
-                activeTool = .select
+                onShortcutToolSelected?(.select)
                 return
             }
         }
 
-        if event.keyCode == 51 || event.keyCode == 117 { // Backspace / Forward Delete
+        if event.keyCode == 51 || event.keyCode == 117 {
             if selectedAnnotationID != nil {
                 deleteSelectedAnnotation()
                 return
             }
         }
-        if event.keyCode == 53 { // Escape clears selection
+
+        if event.keyCode == 53 { // Escape
             if selectedAnnotationID != nil {
                 selectedAnnotationID = nil
                 onSelectionChanged?(nil)
                 updateSelectionChrome()
                 return
             }
+            if activeTool == .cutOutHorizontal || activeTool == .cutOutVertical || activeTool == .liveText {
+                onShortcutToolSelected?(.select)
+                return
+            }
+            onEscapeEmptyPressed?()
+            return
         }
+
+        // Single-key tool shortcuts (when no Cmd/Ctrl/Option modifiers are held).
+        let mods = event.modifierFlags.intersection([.command, .control, .option])
+        if mods.isEmpty, let ch = event.charactersIgnoringModifiers?.lowercased() {
+            let mapped: EditorTool?
+            switch ch {
+            case "v": mapped = .select
+            case "b", "p": mapped = .pen
+            case "h": mapped = .highlighter
+            case "e": mapped = .eraser
+            case "a": mapped = .arrow
+            case "l": mapped = .line
+            case "r": mapped = .rectangle
+            case "o": mapped = .ellipse
+            case "n": mapped = .counter
+            case "m": mapped = .pixelate
+            case "s": mapped = .spotlight
+            case "k": mapped = .redact
+            case "t": mapped = .text
+            case "c": mapped = .crop
+            case "i": mapped = .eyedropper
+            default: mapped = nil
+            }
+            if let mapped {
+                onShortcutToolSelected?(mapped)
+                return
+            }
+        }
+
         super.keyDown(with: event)
     }
 
@@ -469,7 +599,6 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
         guard document != nil else { return }
         window?.makeFirstResponder(self)
 
-        // Commit any open text editor if clicking outside it.
         if let tv = activeTextView {
             let pt = convert(event.locationInWindow, from: nil)
             if !tv.frame.contains(pt) {
@@ -479,20 +608,23 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             }
         }
 
-        if activeTool == .liveText {
-            return
-        }
+        if activeTool == .liveText { return }
 
         let viewPt = convert(event.locationInWindow, from: nil)
+        lastHoveredViewPoint = viewPt
         let pxPt = viewPointToSnipPixel(viewPt)
 
-        // 1. Eyedropper tool: sample sRGB pixel directly from flattened composite (post-redactions!).
         if activeTool == .eyedropper {
             sampleEyedropper(atViewPoint: viewPt)
             return
         }
 
-        // 2. Crop mode drag handling
+        if activeTool == .cutOutHorizontal || activeTool == .cutOutVertical {
+            activeDrag = .cutOut(isHorizontal: activeTool == .cutOutHorizontal, startPx: pxPt, currentPx: pxPt)
+            updateLivePreview()
+            return
+        }
+
         if activeTool == .crop, let cropPx = pendingCropRectPx {
             if let handle = hitTestCropHandle(atPx: pxPt, cropRect: cropPx) {
                 activeDrag = .cropResize(handle: handle, initialRect: cropPx)
@@ -504,7 +636,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             return
         }
 
-        // 3. Check if clicking a resize handle of the currently selected annotation
+        // Handle resize drag on currently selected annotation
         if let selID = selectedAnnotationID,
            let ann = document?.annotations.first(where: { $0.id == selID }),
            let handle = hitTestAnnotationHandle(atPx: pxPt, annotation: ann),
@@ -514,7 +646,6 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             return
         }
 
-        // 4. Select tool (or clicking an already-selected annotation to drag it)
         if activeTool == .select {
             if let hit = hitTestTopAnnotation(atPx: pxPt), let before = document?.snapshot {
                 selectedAnnotationID = hit.id
@@ -529,88 +660,100 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             return
         }
 
-        // 5. Clicking on an already-selected annotation with a shape/text/redact tool drags it
+        // Clicking an already-selected annotation drags it (except in Pen/Highlighter/Eraser/Counter)
         if let selID = selectedAnnotationID,
            let selAnn = document?.annotations.first(where: { $0.id == selID }),
            selAnn.hitTest(point: pxPt, tolerancePx: 8 * scaleFactor),
            let before = document?.snapshot,
-           activeTool != .pen && activeTool != .highlighter && activeTool != .eraser
+           activeTool != .pen && activeTool != .highlighter && activeTool != .eraser && activeTool != .counter
         {
             activeDrag = .moveAnnotation(id: selID, original: selAnn, startPx: pxPt, beforeSnapshot: before, moved: false)
             return
         }
 
-        // 6. Start tool-specific gesture
         switch activeTool {
         case .pen:
-            selectedAnnotationID = nil
-            updateSelectionChrome()
+            selectedAnnotationID = nil; updateSelectionChrome()
             NSEvent.isMouseCoalescingEnabled = false
             activeDrag = .pen(points: [pxPt])
             updateLivePreview()
 
         case .highlighter:
-            selectedAnnotationID = nil
-            updateSelectionChrome()
+            selectedAnnotationID = nil; updateSelectionChrome()
             NSEvent.isMouseCoalescingEnabled = false
             let sourceImg = renderedComposite ?? document!.baseImage
-            let samplePt = CGPoint(x: pxPt.x - currentCropOriginPx.x, y: pxPt.y - currentCropOriginPx.y)
+            let samplePt = CGPoint(x: viewPt.x * scaleFactor, y: viewPt.y * scaleFactor)
             let blend = StrokeGeometry.recommendHighlighterBlendMode(in: sourceImg, around: samplePt)
             activeDrag = .highlighter(points: [pxPt], start: pxPt, blend: blend)
             updateLivePreview()
 
         case .eraser:
-            selectedAnnotationID = nil
-            updateSelectionChrome()
+            selectedAnnotationID = nil; updateSelectionChrome()
             guard let before = document?.snapshot else { return }
             let hit = eraseAnnotationsIntersecting(from: pxPt, to: pxPt)
             activeDrag = .eraser(lastPx: pxPt, erasedAny: hit, beforeSnapshot: before)
 
         case .arrow:
-            selectedAnnotationID = nil
-            updateSelectionChrome()
+            selectedAnnotationID = nil; updateSelectionChrome()
             activeDrag = .shape(kind: .arrow, start: pxPt, current: pxPt)
 
         case .line:
-            selectedAnnotationID = nil
-            updateSelectionChrome()
+            selectedAnnotationID = nil; updateSelectionChrome()
             activeDrag = .shape(kind: .line, start: pxPt, current: pxPt)
 
         case .rectangle:
-            selectedAnnotationID = nil
-            updateSelectionChrome()
+            selectedAnnotationID = nil; updateSelectionChrome()
             activeDrag = .shape(kind: .rectangle, start: pxPt, current: pxPt)
 
         case .ellipse:
-            selectedAnnotationID = nil
-            updateSelectionChrome()
+            selectedAnnotationID = nil; updateSelectionChrome()
             activeDrag = .shape(kind: .ellipse, start: pxPt, current: pxPt)
 
-        case .redact:
-            selectedAnnotationID = nil
-            updateSelectionChrome()
-            activeDrag = .redact(start: pxPt, current: pxPt)
+        case .counter:
+            guard let doc = document else { return }
+            let before = doc.snapshot
+            let id = UUID()
+            let radius = max(13, strokeWidthPt * 3.8) * scaleFactor
+            let ann = Annotation.counter(
+                id: id,
+                center: pxPt,
+                number: doc.nextCounterNumber,
+                color: strokeColor,
+                radiusPx: radius
+            )
+            document?.annotations.append(ann)
+            selectedAnnotationID = id
+            onSelectionChanged?(id)
+            commitSnapshotChange(from: before, actionName: "Add Step Counter")
+
+        case .pixelate, .spotlight, .redact:
+            selectedAnnotationID = nil; updateSelectionChrome()
+            activeDrag = .rectTool(tool: activeTool, start: pxPt, current: pxPt)
+
+        case .magnifier:
+            selectedAnnotationID = nil; updateSelectionChrome()
+            activeDrag = .magnifier(center: pxPt, radius: 52 * scaleFactor)
+            updateLivePreview()
 
         case .text:
-            // Click on existing annotation selects it instead of spawning an empty text box over it.
             if let hit = hitTestTopAnnotation(atPx: pxPt), let before = document?.snapshot {
                 selectedAnnotationID = hit.id
                 onSelectionChanged?(hit.id)
                 updateSelectionChrome()
                 activeDrag = .moveAnnotation(id: hit.id, original: hit, startPx: pxPt, beforeSnapshot: before, moved: false)
             } else {
-                selectedAnnotationID = nil
-                updateSelectionChrome()
+                selectedAnnotationID = nil; updateSelectionChrome()
                 beginTextEditing(atViewPoint: viewPt, snipPixelOrigin: pxPt)
             }
 
-        case .select, .crop, .liveText, .eyedropper:
+        case .select, .crop, .cutOutHorizontal, .cutOutVertical, .liveText, .eyedropper:
             break
         }
     }
 
     override func mouseDragged(with event: NSEvent) {
         let viewPt = convert(event.locationInWindow, from: nil)
+        lastHoveredViewPoint = viewPt
         let pxPt = viewPointToSnipPixel(viewPt)
 
         switch activeDrag {
@@ -625,7 +768,6 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             }
 
         case .highlighter(var pts, let start, let blend):
-            // Default to crisp straight-line highlight (matches mouse usability); hold Option for freehand.
             if event.modifierFlags.contains(.option) {
                 if let last = pts.last, hypot(pxPt.x - last.x, pxPt.y - last.y) >= 2.0 {
                     pts.append(pxPt)
@@ -644,8 +786,17 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             activeDrag = .shape(kind: kind, start: adjusted.start, current: adjusted.end)
             updateLivePreview()
 
-        case .redact(let start, _):
-            activeDrag = .redact(start: start, current: pxPt)
+        case .rectTool(let tool, let start, _):
+            activeDrag = .rectTool(tool: tool, start: start, current: pxPt)
+            updateLivePreview()
+
+        case .magnifier(let center, _):
+            let r = max(24 * scaleFactor, hypot(pxPt.x - center.x, pxPt.y - center.y))
+            activeDrag = .magnifier(center: center, radius: r)
+            updateLivePreview()
+
+        case .cutOut(let isH, let startPx, _):
+            activeDrag = .cutOut(isHorizontal: isH, startPx: startPx, currentPx: pxPt)
             updateLivePreview()
 
         case .eraser(let lastPx, var erasedAny, let before):
@@ -672,9 +823,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
         case .cropMove(let startPx, let initialRect):
             guard let doc = document else { return }
             let full = CGRect(x: 0, y: 0, width: doc.baseImage.width, height: doc.baseImage.height)
-            let dx = pxPt.x - startPx.x
-            let dy = pxPt.y - startPx.y
-            var moved = initialRect.offsetBy(dx: dx, dy: dy)
+            var moved = initialRect.offsetBy(dx: pxPt.x - startPx.x, dy: pxPt.y - startPx.y)
             moved.origin.x = max(0, min(full.width - moved.width, moved.origin.x))
             moved.origin.y = max(0, min(full.height - moved.height, moved.origin.y))
             pendingCropRectPx = moved
@@ -683,10 +832,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
         case .cropResize(let handle, let initialRect):
             guard let doc = document else { return }
             let full = CGRect(x: 0, y: 0, width: doc.baseImage.width, height: doc.baseImage.height)
-            let clampedPt = CGPoint(
-                x: max(0, min(full.width, pxPt.x)),
-                y: max(0, min(full.height, pxPt.y))
-            )
+            let clampedPt = CGPoint(x: max(0, min(full.width, pxPt.x)), y: max(0, min(full.height, pxPt.y)))
             var minX = initialRect.minX, maxX = initialRect.maxX
             var minY = initialRect.minY, maxY = initialRect.maxY
             switch handle {
@@ -706,12 +852,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             guard let doc = document else { return }
             let full = CGRect(x: 0, y: 0, width: doc.baseImage.width, height: doc.baseImage.height)
             let clamped = CGPoint(x: max(0, min(full.width, pxPt.x)), y: max(0, min(full.height, pxPt.y)))
-            let r = CGRect(
-                x: min(startPx.x, clamped.x),
-                y: min(startPx.y, clamped.y),
-                width: abs(clamped.x - startPx.x),
-                height: abs(clamped.y - startPx.y)
-            ).intersection(full)
+            let r = CGRect(x: min(startPx.x, clamped.x), y: min(startPx.y, clamped.y), width: abs(clamped.x - startPx.x), height: abs(clamped.y - startPx.y)).intersection(full)
             if r.width >= 4, r.height >= 4 {
                 pendingCropRectPx = r
                 updateCropOverlay()
@@ -735,32 +876,18 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             let simplified = StrokeGeometry.simplifyRDP(pts, epsilon: 0.75 * scaleFactor)
             guard !simplified.isEmpty else { return }
             let before = doc.snapshot
-            let ann = Annotation.pen(
-                id: UUID(),
-                points: simplified,
-                color: strokeColor,
-                lineWidthPx: strokeWidthPt * scaleFactor
-            )
-            document?.annotations.append(ann)
+            document?.annotations.append(.pen(id: UUID(), points: simplified, color: strokeColor, lineWidthPx: strokeWidthPt * scaleFactor))
             commitSnapshotChange(from: before, actionName: "Pen Stroke")
 
         case .highlighter(let pts, _, let blend):
             let simplified = StrokeGeometry.simplifyRDP(pts, epsilon: 1.0 * scaleFactor)
             guard simplified.count >= 2 else { return }
             let before = doc.snapshot
-            let ann = Annotation.highlighter(
-                id: UUID(),
-                points: simplified,
-                color: highlighterColor,
-                lineWidthPx: highlighterWidthPt * scaleFactor,
-                blendMode: blend
-            )
-            document?.annotations.append(ann)
+            document?.annotations.append(.highlighter(id: UUID(), points: simplified, color: highlighterColor, lineWidthPx: highlighterWidthPt * scaleFactor, blendMode: blend))
             commitSnapshotChange(from: before, actionName: "Highlighter")
 
         case .shape(let kind, let start, let current):
             if hypot(current.x - start.x, current.y - start.y) < 3 * scaleFactor {
-                // Zero-size click in shape tool selects any existing annotation under the cursor!
                 if let hit = hitTestTopAnnotation(atPx: start) {
                     selectedAnnotationID = hit.id
                     onSelectionChanged?(hit.id)
@@ -770,28 +897,13 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             }
             let before = doc.snapshot
             let id = UUID()
-            let ann = Annotation.shape(
-                id: id,
-                kind: kind,
-                start: start,
-                end: current,
-                color: strokeColor,
-                lineWidthPx: strokeWidthPt * scaleFactor,
-                filled: shapeFilled
-            )
-            document?.annotations.append(ann)
-            // Newly drawn shape starts selected so handles are immediately adjustable!
+            document?.annotations.append(.shape(id: id, kind: kind, start: start, end: current, color: strokeColor, lineWidthPx: strokeWidthPt * scaleFactor, filled: shapeFilled))
             selectedAnnotationID = id
             onSelectionChanged?(id)
             commitSnapshotChange(from: before, actionName: "Add \(kind.rawValue.capitalized)")
 
-        case .redact(let start, let current):
-            let rect = CGRect(
-                x: min(start.x, current.x),
-                y: min(start.y, current.y),
-                width: abs(current.x - start.x),
-                height: abs(current.y - start.y)
-            )
+        case .rectTool(let tool, let start, let current):
+            let rect = CGRect(x: min(start.x, current.x), y: min(start.y, current.y), width: abs(current.x - start.x), height: abs(current.y - start.y))
             if rect.width < 4 || rect.height < 4 {
                 if let hit = hitTestTopAnnotation(atPx: start) {
                     selectedAnnotationID = hit.id
@@ -802,10 +914,48 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             }
             let before = doc.snapshot
             let id = UUID()
-            document?.annotations.append(.redact(id: id, rect: rect, color: .black))
+            switch tool {
+            case .pixelate:
+                document?.annotations.append(.pixelate(id: id, rect: rect, blockSizePx: max(8, strokeWidthPt * 3.0) * scaleFactor))
+                selectedAnnotationID = id; onSelectionChanged?(id)
+                commitSnapshotChange(from: before, actionName: "Pixelate")
+            case .spotlight:
+                document?.annotations.append(.spotlight(id: id, rect: rect))
+                selectedAnnotationID = id; onSelectionChanged?(id)
+                commitSnapshotChange(from: before, actionName: "Spotlight")
+            default:
+                document?.annotations.append(.redact(id: id, rect: rect, color: .black))
+                selectedAnnotationID = id; onSelectionChanged?(id)
+                commitSnapshotChange(from: before, actionName: "Redact")
+            }
+
+        case .magnifier(let center, let radius):
+            let before = doc.snapshot
+            let id = UUID()
+            document?.annotations.append(.magnifier(id: id, center: center, radiusPx: radius, zoom: 2.0))
             selectedAnnotationID = id
             onSelectionChanged?(id)
-            commitSnapshotChange(from: before, actionName: "Redact")
+            commitSnapshotChange(from: before, actionName: "Add Magnifier")
+
+        case .cutOut(let isHorizontal, let startPx, let currentPx):
+            guard let flattenedContent = DocumentRenderer.renderContent(doc) else { return }
+            let cropOrigin = doc.cropRect?.rect.origin ?? .zero
+            let cutResult: CGImage?
+            if isHorizontal {
+                let y0 = Int((min(startPx.y, currentPx.y) - cropOrigin.y).rounded())
+                let y1 = Int((max(startPx.y, currentPx.y) - cropOrigin.y).rounded())
+                guard y1 - y0 >= 4 else { return }
+                cutResult = ImageTransforms.cutOutHorizontalStrip(from: flattenedContent, minY: y0, maxY: y1)
+            } else {
+                let x0 = Int((min(startPx.x, currentPx.x) - cropOrigin.x).rounded())
+                let x1 = Int((max(startPx.x, currentPx.x) - cropOrigin.x).rounded())
+                guard x1 - x0 >= 4 else { return }
+                cutResult = ImageTransforms.cutOutVerticalStrip(from: flattenedContent, minX: x0, maxX: x1)
+            }
+            if let cutResult {
+                replaceWholeDocument(with: cutResult, actionName: "Cut Out Strip")
+                onShortcutToolSelected?(.select)
+            }
 
         case .eraser(_, let erasedAny, let before):
             if erasedAny {
@@ -859,15 +1009,14 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
         guard !text.isEmpty, let doc = document else { return }
         let before = doc.snapshot
         let id = UUID()
-        let ann = Annotation.text(
+        document?.annotations.append(.text(
             id: id,
             origin: originPx,
             text: text,
             color: strokeColor,
             fontSizePx: textFontSizePt * scaleFactor,
             hasBackdrop: textHasBackdrop
-        )
-        document?.annotations.append(ann)
+        ))
         selectedAnnotationID = id
         onSelectionChanged?(id)
         commitSnapshotChange(from: before, actionName: "Add Text")
@@ -912,12 +1061,14 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             liveLayer.fillColor = NSColor.clear.cgColor
             liveLayer.strokeColor = strokeColor.cgColor
             liveLayer.lineWidth = strokeWidthPt
+            liveLayer.lineDashPattern = nil
             liveLayer.path = StrokeGeometry.smoothedMidpointPath(for: viewPts)
 
         case .highlighter(let pts, _, let blend):
             let viewPts = pts.map { snipPixelToViewPoint($0) }
             liveLayer.fillColor = NSColor.clear.cgColor
             liveLayer.lineWidth = highlighterWidthPt
+            liveLayer.lineDashPattern = nil
             switch blend {
             case .multiplyOnLight:
                 liveLayer.strokeColor = highlighterColor.cgColor
@@ -932,27 +1083,22 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             let s = snipPixelToViewPoint(startPx)
             let e = snipPixelToViewPoint(endPx)
             liveLayer.compositingFilter = nil
+            liveLayer.lineDashPattern = nil
             liveLayer.lineWidth = strokeWidthPt
             liveLayer.strokeColor = strokeColor.cgColor
-            liveLayer.fillColor = (shapeFilled && (kind == .rectangle || kind == .ellipse))
-                ? strokeColor.cgColor
-                : NSColor.clear.cgColor
+            liveLayer.fillColor = (shapeFilled && (kind == .rectangle || kind == .ellipse)) ? strokeColor.cgColor : NSColor.clear.cgColor
             let path = CGMutablePath()
             switch kind {
             case .line:
-                path.move(to: s)
-                path.addLine(to: e)
+                path.move(to: s); path.addLine(to: e)
             case .arrow:
-                path.move(to: s)
-                path.addLine(to: e)
+                path.move(to: s); path.addLine(to: e)
                 let angle = atan2(e.y - s.y, e.x - s.x)
                 let len = hypot(e.x - s.x, e.y - s.y)
                 let headLen = max(strokeWidthPt * 3.8, min(28, len * 0.35))
                 let headAngle: CGFloat = .pi / 6.5
-                path.move(to: e)
-                path.addLine(to: CGPoint(x: e.x - headLen * cos(angle - headAngle), y: e.y - headLen * sin(angle - headAngle)))
-                path.move(to: e)
-                path.addLine(to: CGPoint(x: e.x - headLen * cos(angle + headAngle), y: e.y - headLen * sin(angle + headAngle)))
+                path.move(to: e); path.addLine(to: CGPoint(x: e.x - headLen * cos(angle - headAngle), y: e.y - headLen * sin(angle - headAngle)))
+                path.move(to: e); path.addLine(to: CGPoint(x: e.x - headLen * cos(angle + headAngle), y: e.y - headLen * sin(angle + headAngle)))
             case .rectangle:
                 path.addRect(CGRect(x: min(s.x, e.x), y: min(s.y, e.y), width: abs(e.x - s.x), height: abs(e.y - s.y)))
             case .ellipse:
@@ -960,17 +1106,52 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             }
             liveLayer.path = path
 
-        case .redact(let startPx, let endPx):
+        case .rectTool(let tool, let startPx, let endPx):
             let s = snipPixelToViewPoint(startPx)
             let e = snipPixelToViewPoint(endPx)
+            let r = CGRect(x: min(s.x, e.x), y: min(s.y, e.y), width: abs(e.x - s.x), height: abs(e.y - s.y))
             liveLayer.compositingFilter = nil
-            liveLayer.fillColor = NSColor.black.cgColor
-            liveLayer.strokeColor = NSColor.white.withAlphaComponent(0.6).cgColor
-            liveLayer.lineWidth = 1.0
-            liveLayer.path = CGPath(
-                rect: CGRect(x: min(s.x, e.x), y: min(s.y, e.y), width: abs(e.x - s.x), height: abs(e.y - s.y)),
-                transform: nil
-            )
+            liveLayer.lineWidth = 1.5
+            switch tool {
+            case .redact:
+                liveLayer.fillColor = NSColor.black.cgColor
+                liveLayer.strokeColor = NSColor.white.withAlphaComponent(0.6).cgColor
+                liveLayer.lineDashPattern = nil
+            case .pixelate:
+                liveLayer.fillColor = NSColor.controlAccentColor.withAlphaComponent(0.22).cgColor
+                liveLayer.strokeColor = NSColor.controlAccentColor.cgColor
+                liveLayer.lineDashPattern = [4, 3]
+            case .spotlight:
+                liveLayer.fillColor = NSColor.white.withAlphaComponent(0.18).cgColor
+                liveLayer.strokeColor = NSColor.white.cgColor
+                liveLayer.lineDashPattern = [5, 3]
+            default:
+                break
+            }
+            liveLayer.path = CGPath(rect: r, transform: nil)
+
+        case .magnifier(let centerPx, let radiusPx):
+            let c = snipPixelToViewPoint(centerPx)
+            let r = radiusPx / scaleFactor
+            liveLayer.compositingFilter = nil
+            liveLayer.fillColor = NSColor.white.withAlphaComponent(0.16).cgColor
+            liveLayer.strokeColor = NSColor.white.cgColor
+            liveLayer.lineWidth = 2.5
+            liveLayer.lineDashPattern = nil
+            liveLayer.path = CGPath(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2), transform: nil)
+
+        case .cutOut(let isH, let startPx, let currentPx):
+            let s = snipPixelToViewPoint(startPx)
+            let e = snipPixelToViewPoint(currentPx)
+            let r = isH
+                ? CGRect(x: 0, y: min(s.y, e.y), width: bounds.width, height: abs(e.y - s.y))
+                : CGRect(x: min(s.x, e.x), y: 0, width: abs(e.x - s.x), height: bounds.height)
+            liveLayer.compositingFilter = nil
+            liveLayer.fillColor = NSColor.systemRed.withAlphaComponent(0.28).cgColor
+            liveLayer.strokeColor = NSColor.systemRed.cgColor
+            liveLayer.lineWidth = 1.5
+            liveLayer.lineDashPattern = [6, 4]
+            liveLayer.path = CGPath(rect: r, transform: nil)
 
         default:
             liveLayer.path = nil
@@ -984,6 +1165,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
         CATransaction.setDisableActions(true)
         liveLayer.path = nil
         liveLayer.compositingFilter = nil
+        liveLayer.lineDashPattern = nil
         CATransaction.commit()
     }
 
@@ -1021,7 +1203,6 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
         var remaining: [Annotation] = []
         remaining.reserveCapacity(doc.annotations.count)
         for ann in doc.annotations {
-            // Security invariant: Eraser NEVER removes a redaction.
             if !ann.isRedaction && ann.intersectsSegment(from: a, to: b, radiusPx: radius) {
                 removed = true
             } else {
@@ -1109,7 +1290,6 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
     }
 
     private func sampleEyedropper(atViewPoint viewPt: CGPoint) {
-        // Sample ONLY from flattened composite (post-redactions) so redacted pixels never leak!
         guard let img = renderedComposite else { return }
         let pxX = max(0, min(img.width - 1, Int((viewPt.x * scaleFactor).rounded())))
         let pxY = max(0, min(img.height - 1, Int((viewPt.y * scaleFactor).rounded())))
@@ -1138,7 +1318,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
     }
 }
 
-/// Scrollable, zoomable container wrapping `EditorCanvasDocumentView`.
+/// Scrollable, zoomable container wrapping `EditorCanvasDocumentView` with Windows 11 calm canvas surface.
 final class EditorCanvasScrollView: NSScrollView {
     let canvasView = EditorCanvasDocumentView(frame: .zero)
     var onZoomChanged: ((CGFloat) -> Void)?
@@ -1148,7 +1328,10 @@ final class EditorCanvasScrollView: NSScrollView {
         super.init(frame: frameRect)
         let clip = CenteredClipView()
         clip.drawsBackground = true
-        clip.backgroundColor = .underPageBackgroundColor
+        clip.backgroundColor = NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return isDark ? NSColor(calibratedWhite: 0.125, alpha: 1.0) : NSColor(calibratedWhite: 0.945, alpha: 1.0)
+        }
         contentView = clip
 
         documentView = canvasView
@@ -1183,10 +1366,23 @@ final class EditorCanvasScrollView: NSScrollView {
         }
     }
 
+    override func scrollWheel(with event: NSEvent) {
+        // Cmd + Scroll wheel zooms smoothly (like Windows 11 Snipping Tool & Shottr).
+        if event.modifierFlags.contains(.command) {
+            let delta = event.scrollingDeltaY
+            if abs(delta) > 0.1 {
+                let factor = delta > 0 ? 1.08 : 0.92
+                setZoom(magnification * factor)
+            }
+            return
+        }
+        super.scrollWheel(with: event)
+    }
+
     func zoomToFit() {
         let docSize = canvasView.frame.size
         guard docSize.width > 1, docSize.height > 1 else { return }
-        let pad: CGFloat = 32
+        let pad: CGFloat = 44
         let availW = max(1, bounds.width - pad * 2)
         let availH = max(1, bounds.height - pad * 2)
         let fit = min(1.0, min(availW / docSize.width, availH / docSize.height))

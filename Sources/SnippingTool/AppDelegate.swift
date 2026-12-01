@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import SnipCore
+import UniformTypeIdentifiers
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let selfTestOutputDir: URL?
@@ -11,8 +12,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let hotkeyManager = HotkeyManager()
     private let delayTimer = DelayTimerController()
     private let overlayController = OverlayController()
+    private lazy var scrollingController = ScrollingCaptureController(captureEngine: captureEngine)
     private let clipboardService = ClipboardService()
     private let toastController = ThumbnailToastController()
+    private let ocrService = TextRecognitionService()
+    private let pinnedManager = PinnedWindowManager()
     private let onboardingController = OnboardingWindowController()
     private lazy var editorManager = EditorWindowManager(
         settings: settings,
@@ -23,11 +27,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings: settings,
         autoSaveStore: autoSaveStore
     )
+    private lazy var libraryController = LibraryWindowController(autoSaveStore: autoSaveStore)
 
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
     private var captureInFlight = false
     private var activeCountdownSeconds: Int = 0
+    private var lastRectangleSelection: (displayID: UInt32, localRect: CGRect)?
+    private var pendingCompositeTarget: (controller: EditorWindowController, direction: ImageTransforms.CompositeDirection)?
 
     init(selfTestOutputDir: URL?) {
         self.selfTestOutputDir = selfTestOutputDir
@@ -39,13 +46,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             appName: "Snipping Tool",
             onNewSnip: #selector(menuNewSnipFromWindow),
             onNewTab: #selector(menuNewTab),
+            onOpenFile: #selector(menuOpenFile),
+            onOpenClipboard: #selector(menuOpenClipboard),
             onSaveAs: #selector(menuSaveAs),
+            onPin: #selector(menuPinCurrent),
             onCopy: #selector(menuCopy),
             onCopy1x: #selector(menuCopy1x),
             onZoomIn: #selector(menuZoomIn),
             onZoomOut: #selector(menuZoomOut),
             onZoomFit: #selector(menuZoomFit),
             onZoomActual: #selector(menuZoomActual),
+            onOpenLibrary: #selector(menuOpenLibrary),
             onOpenSettings: #selector(menuOpenSettings),
             target: self
         )
@@ -74,15 +85,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         hotkeyManager.unregister()
         delayTimer.cancel()
+        scrollingController.cancel()
         overlayController.dismiss(outcome: nil)
         toastController.dismiss()
+        pinnedManager.closeAll()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !captureEngine.hasScreenRecordingPermission {
             onboardingController.show()
         } else if !flag {
-            // Clicking the Dock icon / opening from Spotlight with no open editor jumps straight into snipping mode.
             triggerSnip(fromOwnWindow: false)
         }
         return true
@@ -96,8 +108,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         editorManager.onRequestNewSnip = { [weak self] in
             self?.triggerSnip(fromOwnWindow: true)
         }
+        editorManager.onStartSpecificMode = { [weak self] mode in
+            self?.triggerSnip(fromOwnWindow: true, overrideMode: mode)
+        }
         editorManager.onOpenSettings = { [weak self] in
             self?.settingsController.show()
+        }
+        editorManager.onOpenFile = { [weak self] in
+            self?.openFileInEditor()
+        }
+        editorManager.onOpenClipboard = { [weak self] in
+            self?.openClipboardInEditor()
+        }
+        editorManager.onRepeatLastArea = { [weak self] in
+            self?.repeatLastAreaCapture()
+        }
+        editorManager.onOpenLibrary = { [weak self] in
+            self?.libraryController.show()
+        }
+        editorManager.onPinImage = { [weak self] img, scale, date in
+            self?.pinImage(img, scaleFactor: scale, createdAt: date)
+        }
+        editorManager.onAddCapture = { [weak self] ctrl, dir in
+            self?.pendingCompositeTarget = (ctrl, dir)
+            self?.triggerSnip(fromOwnWindow: true, overrideMode: .rectangle)
         }
         editorManager.onVisibilityChanged = { [weak self] in
             self?.updateActivationPolicy()
@@ -109,10 +143,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsController.onVisibilityChanged = { [weak self] _ in
             self?.updateActivationPolicy()
         }
+
+        libraryController.onOpenRecent = { [weak self] entry in
+            self?.editorManager.openRecent(entry)
+        }
+        libraryController.onCopyRecent = { [weak self] entry in
+            guard let self,
+                  let data = try? Data(contentsOf: entry.fileURL),
+                  let raw = ImageEncoder.decodeImage(data),
+                  let srgb = ImageEncoder.convertToSRGB(raw)
+            else { return }
+            _ = self.clipboardService.copyImage(srgb, scaleFactor: entry.scaleFactor, downscaleTo1x: self.settings.copyAt1x)
+        }
+        libraryController.onPinRecent = { [weak self] entry in
+            guard let self,
+                  let data = try? Data(contentsOf: entry.fileURL),
+                  let raw = ImageEncoder.decodeImage(data),
+                  let srgb = ImageEncoder.convertToSRGB(raw)
+            else { return }
+            self.pinImage(srgb, scaleFactor: entry.scaleFactor, createdAt: entry.createdAt)
+        }
+        libraryController.onOpenFolder = { [weak self] in
+            self?.menuOpenScreenshotsFolder()
+        }
+        libraryController.onVisibilityChanged = { [weak self] _ in
+            self?.updateActivationPolicy()
+        }
     }
 
     private func updateActivationPolicy() {
-        let shouldBeRegular = editorManager.hasVisibleEditor || settingsController.isVisible
+        let shouldBeRegular = editorManager.hasVisibleEditor
+            || settingsController.isVisible
+            || libraryController.isVisible
         let target: NSApplication.ActivationPolicy = shouldBeRegular ? .regular : .accessory
         if NSApp.activationPolicy() != target {
             NSApp.setActivationPolicy(target)
@@ -126,7 +188,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem?.button?.toolTip = "Click to snip (\(settings.hotkey.displayString)) · Right-click for menu"
     }
 
-    // MARK: - Status Bar Menu
+    // MARK: - Status Bar (Left-Click = Snip, Right-Click = Menu)
 
     private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -169,11 +231,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func updateStatusItemAppearance(button: NSStatusBarButton?, countdown: Int) {
         guard let button else { return }
         button.image = NSImage(systemSymbolName: "scissors", accessibilityDescription: "Snipping Tool")
-        if countdown > 0 {
-            button.title = " \(countdown)"
-        } else {
-            button.title = ""
-        }
+        button.title = countdown > 0 ? " \(countdown)" : ""
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -190,6 +248,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(.separator())
         }
 
+        if scrollingController.isCapturing {
+            let finishScroll = NSMenuItem(title: "Finish Scrolling Capture", action: #selector(menuFinishScrolling), keyEquivalent: "")
+            finishScroll.target = self
+            menu.addItem(finishScroll)
+            menu.addItem(.separator())
+        }
+
         let snipItem = NSMenuItem(
             title: "New Snip (\(settings.hotkey.displayString))",
             action: #selector(menuNewSnipFromStatusBar),
@@ -198,24 +263,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         snipItem.target = self
         menu.addItem(snipItem)
 
-        let openWinItem = NSMenuItem(
-            title: "Open Snipping Tool Window",
-            action: #selector(menuOpenWindow),
-            keyEquivalent: ""
-        )
+        let scrollItem = NSMenuItem(title: "Scrolling Capture", action: #selector(menuStartScrolling), keyEquivalent: "")
+        scrollItem.target = self
+        menu.addItem(scrollItem)
+
+        let ocrItem = NSMenuItem(title: "Instant OCR / QR Scan", action: #selector(menuStartOCRQR), keyEquivalent: "")
+        ocrItem.target = self
+        menu.addItem(ocrItem)
+
+        let repeatItem = NSMenuItem(title: "Repeat Last Area", action: #selector(menuRepeatLastArea), keyEquivalent: "")
+        repeatItem.target = self
+        repeatItem.isEnabled = (lastRectangleSelection != nil)
+        menu.addItem(repeatItem)
+
+        menu.addItem(.separator())
+
+        let openWinItem = NSMenuItem(title: "Open Snipping Tool Window", action: #selector(menuOpenWindow), keyEquivalent: "")
         openWinItem.target = self
         menu.addItem(openWinItem)
+
+        let openClipItem = NSMenuItem(title: "Open from Clipboard", action: #selector(menuOpenClipboard), keyEquivalent: "")
+        openClipItem.target = self
+        menu.addItem(openClipItem)
+
+        let openFileItem = NSMenuItem(title: "Open Image File…", action: #selector(menuOpenFile), keyEquivalent: "")
+        openFileItem.target = self
+        menu.addItem(openFileItem)
+
+        let libItem = NSMenuItem(title: "Library Gallery…", action: #selector(menuOpenLibrary), keyEquivalent: "")
+        libItem.target = self
+        menu.addItem(libItem)
 
         menu.addItem(.separator())
 
         // Mode submenu
-        let modeMenuItem = NSMenuItem(title: "Capture Mode", action: nil, keyEquivalent: "")
+        let modeMenuItem = NSMenuItem(title: "Default Capture Mode", action: nil, keyEquivalent: "")
         let modeMenu = NSMenu()
         let modes: [(CaptureMode, String)] = [
             (.rectangle, "Rectangle"),
             (.freeform, "Freeform"),
             (.window, "Window"),
             (.fullScreen, "Full Screen"),
+            (.scrolling, "Scrolling Capture"),
+            (.ocrQR, "Instant OCR / QR"),
         ]
         for (mode, label) in modes {
             let mi = NSMenuItem(title: label, action: #selector(menuSelectMode(_:)), keyEquivalent: "")
@@ -307,6 +397,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         triggerSnip(fromOwnWindow: true)
     }
 
+    @objc private func menuStartScrolling() {
+        triggerSnip(fromOwnWindow: false, overrideMode: .scrolling)
+    }
+
+    @objc private func menuStartOCRQR() {
+        triggerSnip(fromOwnWindow: false, overrideMode: .ocrQR)
+    }
+
+    @objc private func menuFinishScrolling() {
+        scrollingController.finish()
+    }
+
+    @objc private func menuRepeatLastArea() {
+        repeatLastAreaCapture()
+    }
+
     @objc private func menuCancelTimer() {
         delayTimer.cancel()
         activeCountdownSeconds = 0
@@ -319,6 +425,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func menuOpenWindow() {
         editorManager.showEmptyOrCurrent()
+    }
+
+    @objc private func menuOpenFile() {
+        openFileInEditor()
+    }
+
+    @objc private func menuOpenClipboard() {
+        openClipboardInEditor()
+    }
+
+    @objc private func menuOpenLibrary() {
+        libraryController.show()
+    }
+
+    @objc private func menuPinCurrent() {
+        editorManager.activeController?.pinCurrent()
     }
 
     @objc private func menuSelectMode(_ sender: NSMenuItem) {
@@ -334,9 +456,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func menuOpenRecent(_ sender: NSMenuItem) {
         guard let url = sender.representedObject as? URL,
               let entry = autoSaveStore.recents.first(where: { $0.fileURL == url })
-        else {
-            return
-        }
+        else { return }
         editorManager.openRecent(entry)
     }
 
@@ -363,7 +483,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func menuCopy() {
-        // When editing text or in interactive Live Text mode, let the focused responder copy text.
         if editorManager.activeController?.state.activeTool == .liveText {
             if NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil) {
                 return
@@ -396,15 +515,93 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         editorManager.activeController?.zoomActualSize()
     }
 
+    // MARK: - Utilities (Open File, Open Clipboard, Repeat Last Area, Pin)
+
+    private func openFileInEditor() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.image]
+        panel.directoryURL = settings.autoSaveFolderURL
+        if panel.runModal() == .OK, let url = panel.url,
+           let data = try? Data(contentsOf: url),
+           let raw = ImageEncoder.decodeImage(data),
+           let srgb = ImageEncoder.convertToSRGB(raw)
+        {
+            var scale: CGFloat = 1.0
+            if let dpi = ImageEncoder.readImageDPI(data), dpi.dpiWidth > 100 {
+                scale = CGFloat((dpi.dpiWidth / 72.0).rounded())
+            }
+            let doc = SnipDocument(baseImage: srgb, scaleFactor: scale, captureMode: .rectangle)
+            editorManager.openDocument(doc, autoSavedURL: url, copiedChangeCount: nil)
+        }
+    }
+
+    private func openClipboardInEditor() {
+        guard let img = EditorWindowController.readImageFromGeneralPasteboard() else {
+            toastController.showBanner(
+                title: "Clipboard is empty",
+                subtitle: "Copy an image first, then press ⇧⌘V to open it here.",
+                symbol: "doc.on.clipboard",
+                displayGeometry: captureEngine.currentDisplayLayout()?.displays.first
+            )
+            return
+        }
+        let doc = SnipDocument(baseImage: img, scaleFactor: 1.0, captureMode: .rectangle)
+        editorManager.openDocument(doc, autoSavedURL: nil, copiedChangeCount: nil)
+    }
+
+    private func repeatLastAreaCapture() {
+        guard let last = lastRectangleSelection else {
+            triggerSnip(fromOwnWindow: false, overrideMode: .rectangle)
+            return
+        }
+        guard captureEngine.hasScreenRecordingPermission else {
+            onboardingController.show()
+            return
+        }
+        toastController.dismiss()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let snapshot = try await self.captureEngine.captureAllDisplays(excludingOwnApp: true)
+                guard let frame = snapshot.framesByDisplayID[last.displayID] else { return }
+                let pxRect = frame.geometry.displayPixelRect(fromLocalFlippedRect: last.localRect)
+                guard let cropped = ImageEncoder.cropAndConvertToSRGB(frame.image, pixelRect: pxRect) else { return }
+                let doc = SnipDocument(baseImage: cropped, scaleFactor: frame.geometry.scaleFactor, captureMode: .rectangle)
+                await self.handleCapturedDocument(doc, displayGeometry: frame.geometry, openEditorDirectly: false)
+            } catch {
+                fputs("[SnippingTool] Repeat area failed: \(error.localizedDescription)\n", stderr)
+            }
+        }
+    }
+
+    private func pinImage(_ image: CGImage, scaleFactor: CGFloat, createdAt: Date) {
+        pinnedManager.pin(
+            image: image,
+            scaleFactor: scaleFactor,
+            createdAt: createdAt,
+            onCopy: { [weak self] img, scale, downscale1x in
+                _ = self?.clipboardService.copyImage(img, scaleFactor: scale, downscaleTo1x: downscale1x)
+            },
+            onEdit: { [weak self] doc in
+                self?.editorManager.openDocument(doc, autoSavedURL: nil, copiedChangeCount: nil)
+            }
+        )
+    }
+
     // MARK: - Core Snip Loop
 
-    func triggerSnip(fromOwnWindow: Bool) {
-        // Pressing hotkey while overlay is active cancels the overlay.
+    func triggerSnip(fromOwnWindow: Bool, overrideMode: CaptureMode? = nil) {
         if overlayController.isPresenting {
             overlayController.dismiss(outcome: .cancelled)
             return
         }
-        // Pressing hotkey while delay timer is running cancels the countdown.
+        if scrollingController.isCapturing {
+            scrollingController.finish()
+            return
+        }
         if delayTimer.isRunning {
             menuCancelTimer()
             return
@@ -423,7 +620,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let delay = settings.delaySeconds
-        if delay > 0 {
+        if delay > 0 && pendingCompositeTarget == nil {
             delayTimer.start(
                 seconds: delay,
                 hotkeyLabel: settings.hotkey.displayString,
@@ -438,15 +635,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 onComplete: { [weak self] in
                     self?.activeCountdownSeconds = 0
                     self?.updateStatusItemAppearance(button: self?.statusItem?.button, countdown: 0)
-                    self?.executeFreezeAndCapture(openEditorDirectly: fromOwnWindow, waitedForHide: true)
+                    self?.executeFreezeAndCapture(openEditorDirectly: fromOwnWindow, waitedForHide: true, overrideMode: overrideMode)
                 }
             )
         } else {
-            executeFreezeAndCapture(openEditorDirectly: fromOwnWindow, waitedForHide: !fromOwnWindow)
+            executeFreezeAndCapture(openEditorDirectly: fromOwnWindow, waitedForHide: !fromOwnWindow, overrideMode: overrideMode)
         }
     }
 
-    private func executeFreezeAndCapture(openEditorDirectly: Bool, waitedForHide: Bool) {
+    private func executeFreezeAndCapture(
+        openEditorDirectly: Bool,
+        waitedForHide: Bool,
+        overrideMode: CaptureMode?
+    ) {
         guard !captureInFlight else { return }
         captureInFlight = true
         let activity = ProcessInfo.processInfo.beginActivity(
@@ -465,22 +666,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
 
             if !waitedForHide {
-                // Allow previously active app to redraw active window titlebars after NSApp.hide.
                 try? await Task.sleep(for: .milliseconds(220))
             }
 
-            let initialMode = self.settings.lastCaptureMode
+            let initialMode = overrideMode ?? self.settings.lastCaptureMode
 
-            // Full Screen mode pre-selected: capture cursor's display immediately with zero overlay flash.
-            if initialMode == .fullScreen {
+            if initialMode == .fullScreen && self.pendingCompositeTarget == nil {
                 do {
                     let (image, geom) = try await self.captureEngine.captureCursorDisplay(excludingOwnApp: true)
                     let doc = SnipDocument(baseImage: image, scaleFactor: geom.scaleFactor, captureMode: .fullScreen)
-                    await self.handleCapturedDocument(
-                        doc,
-                        displayGeometry: geom,
-                        openEditorDirectly: openEditorDirectly
-                    )
+                    await self.handleCapturedDocument(doc, displayGeometry: geom, openEditorDirectly: openEditorDirectly)
                 } catch {
                     fputs("[SnippingTool] Full-screen capture failed: \(error.localizedDescription)\n", stderr)
                 }
@@ -500,7 +695,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     initialMode: initialMode,
                     windowCaptureIsolatedDefault: self.settings.windowCaptureIsolatedDefault,
                     onModeChanged: { [weak self] newMode in
-                        self?.settings.lastCaptureMode = newMode
+                        if overrideMode == nil {
+                            self?.settings.lastCaptureMode = newMode
+                        }
                         if newMode == .window {
                             Task { @MainActor [weak self] in
                                 await self?.captureEngine.refreshWindowsForIsolatedCapture()
@@ -515,17 +712,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                 )
             } catch {
+                self.pendingCompositeTarget = nil
                 fputs("[SnippingTool] Capture failed: \(error.localizedDescription)\n", stderr)
             }
         }
     }
 
     private func handleOverlayOutcome(_ outcome: OverlayOutcome, openEditorDirectly: Bool) async {
+        // Check if this snip was triggered by "Add Capture / Side-by-Side" from an open Editor.
+        if let compositeReq = pendingCompositeTarget {
+            pendingCompositeTarget = nil
+            switch outcome {
+            case .captured(let image, _, _, _, _):
+                compositeReq.controller.appendCompositeImage(image, direction: compositeReq.direction)
+                compositeReq.controller.showEmptyOrCurrent()
+            case .capturedFrozenWindow(let candidate, let frozenCrop, _, _):
+                let refined = await captureEngine.refineWindowCropCorners(windowID: candidate.windowID, frozenCrop: frozenCrop, timeoutMs: 250)
+                compositeReq.controller.appendCompositeImage(refined, direction: compositeReq.direction)
+                compositeReq.controller.showEmptyOrCurrent()
+            default:
+                compositeReq.controller.showEmptyOrCurrent()
+            }
+            return
+        }
+
         switch outcome {
         case .cancelled:
             fputs("[SnippingTool] Snip cancelled\n", stderr)
 
-        case .captured(let image, let scale, let mode, let geom):
+        case .captured(let image, let scale, let mode, let geom, let localRect):
+            if mode == .rectangle, let localRect {
+                lastRectangleSelection = (geom.displayID, localRect)
+            }
             let doc = SnipDocument(baseImage: image, scaleFactor: scale, captureMode: mode)
             await handleCapturedDocument(doc, displayGeometry: geom, openEditorDirectly: openEditorDirectly)
 
@@ -548,6 +766,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             let doc = SnipDocument(baseImage: finalImage, scaleFactor: scale, captureMode: .window)
             await handleCapturedDocument(doc, displayGeometry: geom, openEditorDirectly: openEditorDirectly)
+
+        case .scrollingSelected(let geom, let localRect, let initialCrop):
+            scrollingController.start(display: geom, localFlippedRect: localRect, initialCrop: initialCrop) { [weak self] stitched, display in
+                guard let self, let stitched, let display else { return }
+                Task { @MainActor in
+                    let doc = SnipDocument(baseImage: stitched, scaleFactor: display.scaleFactor, captureMode: .scrolling)
+                    await self.handleCapturedDocument(doc, displayGeometry: display, openEditorDirectly: openEditorDirectly)
+                }
+            }
+
+        case .ocrQRSelected(let image, let geom):
+            await performInstantOCRorQR(on: image, displayGeometry: geom)
+        }
+    }
+
+    private func performInstantOCRorQR(on image: CGImage, displayGeometry: DisplayGeometry) async {
+        do {
+            let (text, isQR) = try await ocrService.extractTextOrQR(
+                from: image,
+                removeLineBreaks: settings.ocrRemoveLineBreaks
+            )
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            toastController.showBanner(
+                title: isQR ? "QR Code copied to clipboard" : "Text copied to clipboard",
+                subtitle: text.replacingOccurrences(of: "\n", with: " "),
+                symbol: isQR ? "qrcode.viewfinder" : "text.viewfinder",
+                displayGeometry: displayGeometry
+            )
+        } catch {
+            toastController.showBanner(
+                title: "No text or QR found",
+                subtitle: error.localizedDescription,
+                symbol: "text.viewfinder",
+                displayGeometry: displayGeometry
+            )
         }
     }
 
@@ -592,12 +846,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         copiedChangeCount: copiedChangeCount
                     )
                 },
+                onPin: { [weak self] in
+                    self?.pinImage(doc.baseImage, scaleFactor: doc.scaleFactor, createdAt: doc.createdAt)
+                },
                 onCopy1x: { [weak self] in
                     _ = self?.clipboardService.copyImage(
                         doc.baseImage,
                         scaleFactor: doc.scaleFactor,
                         downscaleTo1x: true
                     )
+                },
+                onOCR: { [weak self] in
+                    guard let self else { return }
+                    Task { @MainActor in
+                        await self.performInstantOCRorQR(on: doc.baseImage, displayGeometry: displayGeometry)
+                    }
                 },
                 onSaveAs: { [weak self] in
                     _ = self?.autoSaveStore.presentSaveAsPanel(

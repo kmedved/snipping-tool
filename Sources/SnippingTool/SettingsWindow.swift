@@ -164,6 +164,16 @@ private struct SettingsContentView: View {
                     get: { settings.windowCaptureIsolatedDefault },
                     set: { settings.windowCaptureIsolatedDefault = $0 }
                 ))
+
+                Toggle("Press Esc in Editor to copy and close window (Shottr-style)", isOn: Binding(
+                    get: { settings.escCopiesAndClosesEditor },
+                    set: { settings.escCopiesAndClosesEditor = $0 }
+                ))
+
+                Toggle("Remove single line breaks when copying OCR text", isOn: Binding(
+                    get: { settings.ocrRemoveLineBreaks },
+                    set: { settings.ocrRemoveLineBreaks = $0 }
+                ))
             }
 
             Divider()

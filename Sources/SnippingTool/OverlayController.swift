@@ -44,6 +44,8 @@ enum OverlaySelectionResult {
     case freeform(display: DisplayGeometry, localPoints: [CGPoint])
     case window(display: DisplayGeometry, candidate: WindowCandidate, requestIsolated: Bool)
     case fullScreen(display: DisplayGeometry)
+    case scrolling(display: DisplayGeometry, localRect: CGRect)
+    case ocrQR(display: DisplayGeometry, localRect: CGRect)
 }
 
 /// Flipped display-local overlay view displaying the frozen frame via `layer.contents`
@@ -75,6 +77,7 @@ final class OverlayCanvasView: NSView {
     private var hoveredWindow: WindowHitResult?
     private var isSpaceRepositioning = false
     private var lastDragPoint: CGPoint = .zero
+    private var lastHoverPoint: CGPoint?
     private var isDragging = false
 
     var onSelect: ((OverlaySelectionResult) -> Void)?
@@ -224,8 +227,11 @@ final class OverlayCanvasView: NSView {
         addSubview(loupeContainer)
     }
 
-    private func updateLoupe(atLocalPoint pt: CGPoint) {
-        guard !hideScrimForAlignmentTest, (mode == .rectangle || mode == .freeform) else {
+    private func updateLoupe(atLocalPoint pt: CGPoint, optionHeld: Bool) {
+        // Keep normal snipping calm & faithful to Windows 11; reveal precision zoom loupe while holding Option (⌥).
+        guard optionHeld, !hideScrimForAlignmentTest,
+              (mode == .rectangle || mode == .freeform || mode == .scrolling || mode == .ocrQR)
+        else {
             loupeContainer.isHidden = true
             return
         }
@@ -339,9 +345,22 @@ final class OverlayCanvasView: NSView {
         case 21: // 4
             onModeChangeRequested?(.fullScreen)
             return
+        case 23: // 5
+            onModeChangeRequested?(.scrolling)
+            return
+        case 22: // 6
+            onModeChangeRequested?(.ocrQR)
+            return
         default:
             super.keyDown(with: event)
         }
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        if let pt = lastHoverPoint {
+            updateLoupe(atLocalPoint: pt, optionHeld: event.modifierFlags.contains(.option))
+        }
+        super.flagsChanged(with: event)
     }
 
     override func keyUp(with event: NSEvent) {
@@ -359,6 +378,7 @@ final class OverlayCanvasView: NSView {
     override func mouseMoved(with event: NSEvent) {
         guard !hideScrimForAlignmentTest else { return }
         let pt = convert(event.locationInWindow, from: nil)
+        lastHoverPoint = pt
         switch mode {
         case .window:
             loupeContainer.isHidden = true
@@ -366,8 +386,8 @@ final class OverlayCanvasView: NSView {
         case .fullScreen:
             loupeContainer.isHidden = true
             updateFullScreenHover(active: true)
-        case .rectangle, .freeform:
-            updateLoupe(atLocalPoint: pt)
+        case .rectangle, .freeform, .scrolling, .ocrQR:
+            updateLoupe(atLocalPoint: pt, optionHeld: event.modifierFlags.contains(.option))
         }
     }
 
@@ -390,14 +410,14 @@ final class OverlayCanvasView: NSView {
         }
 
         switch mode {
-        case .rectangle:
+        case .rectangle, .scrolling, .ocrQR:
             dragOrigin = pt
             lastDragPoint = pt
             currentRect = CGRect(origin: pt, size: .zero)
             isDragging = true
             isSpaceRepositioning = false
             pillHostingView?.isHidden = true
-            updateScrimAndBorder(selectionRect: currentRect, accentBorder: false)
+            updateScrimAndBorder(selectionRect: currentRect, accentBorder: mode != .rectangle)
 
         case .freeform:
             freeformPoints = [pt]
@@ -427,9 +447,10 @@ final class OverlayCanvasView: NSView {
             x: max(0, min(bounds.width, pt.x)),
             y: max(0, min(bounds.height, pt.y))
         )
+        lastHoverPoint = clampedPt
 
         switch mode {
-        case .rectangle:
+        case .rectangle, .scrolling, .ocrQR:
             guard var origin = dragOrigin else { return }
             if isSpaceRepositioning, var rect = currentRect {
                 let dx = clampedPt.x - lastDragPoint.x
@@ -440,7 +461,7 @@ final class OverlayCanvasView: NSView {
                 dragOrigin = origin
                 currentRect = rect
                 lastDragPoint = clampedPt
-                updateScrimAndBorder(selectionRect: rect, accentBorder: false)
+                updateScrimAndBorder(selectionRect: rect, accentBorder: mode != .rectangle)
                 showDimensionsBadge(forLocalRect: rect)
                 return
             }
@@ -461,9 +482,9 @@ final class OverlayCanvasView: NSView {
 
             currentRect = rect
             lastDragPoint = clampedPt
-            updateScrimAndBorder(selectionRect: rect, accentBorder: false)
+            updateScrimAndBorder(selectionRect: rect, accentBorder: mode != .rectangle)
             showDimensionsBadge(forLocalRect: rect)
-            updateLoupe(atLocalPoint: clampedPt)
+            updateLoupe(atLocalPoint: clampedPt, optionHeld: event.modifierFlags.contains(.option))
 
         case .freeform:
             if let last = freeformPoints.last {
@@ -473,7 +494,7 @@ final class OverlayCanvasView: NSView {
                     updateFreeformPath()
                 }
             }
-            updateLoupe(atLocalPoint: clampedPt)
+            updateLoupe(atLocalPoint: clampedPt, optionHeld: event.modifierFlags.contains(.option))
 
         case .window, .fullScreen:
             break
@@ -490,7 +511,7 @@ final class OverlayCanvasView: NSView {
         }
 
         switch mode {
-        case .rectangle:
+        case .rectangle, .scrolling, .ocrQR:
             guard let rect = currentRect else {
                 onCancel?()
                 return
@@ -500,7 +521,14 @@ final class OverlayCanvasView: NSView {
                 onCancel?()
                 return
             }
-            onSelect?(.rectangle(display: geometry, localRect: rect))
+            switch mode {
+            case .scrolling:
+                onSelect?(.scrolling(display: geometry, localRect: rect))
+            case .ocrQR:
+                onSelect?(.ocrQR(display: geometry, localRect: rect))
+            default:
+                onSelect?(.rectangle(display: geometry, localRect: rect))
+            }
 
         case .freeform:
             let pts = freeformPoints
@@ -525,7 +553,7 @@ final class OverlayCanvasView: NSView {
         CATransaction.commit()
 
         switch mode {
-        case .rectangle, .freeform:
+        case .rectangle, .freeform, .scrolling, .ocrQR:
             updateScrimAndBorder(selectionRect: nil, accentBorder: false)
         case .window:
             updateWindowHoverAtCurrentMouse()
@@ -658,7 +686,13 @@ final class OverlayCanvasView: NSView {
             hideBadge()
             return
         }
-        showBadge(text: "\(w) × \(h)", anchoredTo: rect)
+        let prefix: String
+        switch mode {
+        case .scrolling: prefix = "Scroll · "
+        case .ocrQR: prefix = "OCR/QR · "
+        default: prefix = ""
+        }
+        showBadge(text: "\(prefix)\(w) × \(h)", anchoredTo: rect)
     }
 
     private func showBadge(text: String, anchoredTo rect: CGRect) {
@@ -748,9 +782,11 @@ private nonisolated final class OverlayWatchdog: @unchecked Sendable {
 }
 
 enum OverlayOutcome {
-    case captured(image: CGImage, scaleFactor: CGFloat, mode: CaptureMode, displayGeometry: DisplayGeometry)
+    case captured(image: CGImage, scaleFactor: CGFloat, mode: CaptureMode, displayGeometry: DisplayGeometry, localRect: CGRect?)
     case capturedFrozenWindow(candidate: WindowCandidate, frozenCrop: CGImage, scaleFactor: CGFloat, displayGeometry: DisplayGeometry)
     case requestedIsolatedWindow(candidate: WindowCandidate, fallbackImage: CGImage, scaleFactor: CGFloat, displayGeometry: DisplayGeometry)
+    case scrollingSelected(displayGeometry: DisplayGeometry, localRect: CGRect, initialCrop: CGImage)
+    case ocrQRSelected(image: CGImage, displayGeometry: DisplayGeometry)
     case cancelled
 }
 
@@ -881,7 +917,31 @@ final class OverlayController {
                 dismiss(outcome: .cancelled)
                 return
             }
-            dismiss(outcome: .captured(image: cropped, scaleFactor: geometry.scaleFactor, mode: .rectangle, displayGeometry: geometry))
+            dismiss(outcome: .captured(image: cropped, scaleFactor: geometry.scaleFactor, mode: .rectangle, displayGeometry: geometry, localRect: localRect))
+
+        case .scrolling(let geometry, let localRect):
+            guard let frozenFrame = activeSnapshot?.framesByDisplayID[geometry.displayID] else {
+                dismiss(outcome: .cancelled)
+                return
+            }
+            let pixelRect = geometry.displayPixelRect(fromLocalFlippedRect: localRect)
+            guard let initialCrop = ImageEncoder.cropAndConvertToSRGB(frozenFrame.image, pixelRect: pixelRect) else {
+                dismiss(outcome: .cancelled)
+                return
+            }
+            dismiss(outcome: .scrollingSelected(displayGeometry: geometry, localRect: localRect, initialCrop: initialCrop))
+
+        case .ocrQR(let geometry, let localRect):
+            guard let frozenFrame = activeSnapshot?.framesByDisplayID[geometry.displayID] else {
+                dismiss(outcome: .cancelled)
+                return
+            }
+            let pixelRect = geometry.displayPixelRect(fromLocalFlippedRect: localRect)
+            guard let cropped = ImageEncoder.cropAndConvertToSRGB(frozenFrame.image, pixelRect: pixelRect) else {
+                dismiss(outcome: .cancelled)
+                return
+            }
+            dismiss(outcome: .ocrQRSelected(image: cropped, displayGeometry: geometry))
 
         case .freeform(let geometry, let localPoints):
             guard let frozenFrame = activeSnapshot?.framesByDisplayID[geometry.displayID] else {
@@ -896,7 +956,7 @@ final class OverlayController {
                 dismiss(outcome: .cancelled)
                 return
             }
-            dismiss(outcome: .captured(image: clipped, scaleFactor: geometry.scaleFactor, mode: .freeform, displayGeometry: geometry))
+            dismiss(outcome: .captured(image: clipped, scaleFactor: geometry.scaleFactor, mode: .freeform, displayGeometry: geometry, localRect: nil))
 
         case .window(let geometry, let candidate, let requestIsolated):
             guard let frozenFrame = activeSnapshot?.framesByDisplayID[geometry.displayID] else {
@@ -931,7 +991,7 @@ final class OverlayController {
                 dismiss(outcome: .cancelled)
                 return
             }
-            dismiss(outcome: .captured(image: srgb, scaleFactor: geometry.scaleFactor, mode: .fullScreen, displayGeometry: geometry))
+            dismiss(outcome: .captured(image: srgb, scaleFactor: geometry.scaleFactor, mode: .fullScreen, displayGeometry: geometry, localRect: nil))
         }
     }
 

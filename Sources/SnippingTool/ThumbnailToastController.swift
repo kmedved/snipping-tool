@@ -67,9 +67,9 @@ private final class DraggableThumbnailView: NSView, NSDraggingSource {
         wantsLayer = true
         layer?.cornerRadius = 8
         layer?.masksToBounds = true
-        layer?.backgroundColor = NSColor(calibratedWhite: 0.16, alpha: 1).cgColor
-        layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
-        layer?.borderWidth = 1
+        layer?.backgroundColor = NSColor(calibratedWhite: 0.14, alpha: 0.9).cgColor
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.12).cgColor
+        layer?.borderWidth = 0.75
 
         let imgView = NSImageView(frame: bounds)
         imgView.autoresizingMask = [.width, .height]
@@ -154,17 +154,20 @@ private final class ToastPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-private final class ToastContainerView: NSView {
+private final class ToastVisualCardView: NSVisualEffectView {
     var onHoverChanged: ((Bool) -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        material = .hudWindow
+        blendingMode = .behindWindow
+        state = .active
+        appearance = NSAppearance(named: .darkAqua)
         wantsLayer = true
         layer?.cornerRadius = 14
         layer?.masksToBounds = true
-        layer?.backgroundColor = NSColor(calibratedWhite: 0.11, alpha: 0.94).cgColor
         layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
-        layer?.borderWidth = 1
+        layer?.borderWidth = 0.75
 
         let area = NSTrackingArea(
             rect: .zero,
@@ -187,8 +190,39 @@ private final class ToastContainerView: NSView {
     }
 }
 
-/// Shows a non-activating bottom-right floating thumbnail toast after a hotkey snip.
-/// Click opens the Editor; drag drops the PNG directly into Slack, Mail, or Finder.
+private final class SubtleIconButton: NSButton {
+    private var hoverActive = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        isBordered = false
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        contentTintColor = NSColor.white.withAlphaComponent(0.88)
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    override func mouseEntered(with event: NSEvent) {
+        hoverActive = true
+        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hoverActive = false
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+}
+
+/// Sleek Windows 11-inspired frosted floating notification card for snips and instant OCR/QR banners.
 final class ThumbnailToastController {
     private var panel: ToastPanel?
     private var dismissTask: Task<Void, Never>?
@@ -201,16 +235,18 @@ final class ThumbnailToastController {
         copiedAt1x: Bool,
         displayGeometry: DisplayGeometry?,
         onOpenEditor: @escaping () -> Void,
+        onPin: @escaping () -> Void,
         onCopy1x: @escaping () -> Void,
+        onOCR: @escaping () -> Void,
         onSaveAs: @escaping () -> Void
     ) {
         dismiss()
 
-        let toastW: CGFloat = 296
-        let toastH: CGFloat = 216
+        let toastW: CGFloat = 312
+        let toastH: CGFloat = 224
 
-        let container = ToastContainerView(frame: NSRect(x: 0, y: 0, width: toastW, height: toastH))
-        container.onHoverChanged = { [weak self] hovering in
+        let card = ToastVisualCardView(frame: NSRect(x: 0, y: 0, width: toastW, height: toastH))
+        card.onHoverChanged = { [weak self] hovering in
             self?.isHovered = hovering
             if hovering {
                 self?.dismissTask?.cancel()
@@ -220,84 +256,100 @@ final class ThumbnailToastController {
             }
         }
 
-        // Top bar: status title + dismiss button
+        // Header: tiny scissors glyph + status + close X
+        let badgeIcon = NSImageView(frame: NSRect(x: 12, y: toastH - 28, width: 15, height: 15))
+        badgeIcon.image = NSImage(systemSymbolName: "scissors", accessibilityDescription: nil)
+        badgeIcon.contentTintColor = .controlAccentColor
+        card.addSubview(badgeIcon)
+
         let statusTitle: String
         if copiedToClipboard {
-            statusTitle = copiedAt1x ? "Copied (1×) · Click to edit" : "Copied · Click to edit"
+            statusTitle = copiedAt1x ? "Snip copied at 1×" : "Snip copied to clipboard"
         } else {
-            statusTitle = "Captured · Click to edit"
+            statusTitle = "Snip captured"
         }
 
         let titleField = NSTextField(labelWithString: statusTitle)
         titleField.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
         titleField.textColor = .white
-        titleField.frame = NSRect(x: 12, y: toastH - 28, width: toastW - 44, height: 18)
-        container.addSubview(titleField)
+        titleField.frame = NSRect(x: 32, y: toastH - 29, width: toastW - 64, height: 17)
+        card.addSubview(titleField)
 
-        let closeBtn = NSButton(frame: NSRect(x: toastW - 28, y: toastH - 30, width: 20, height: 20))
-        closeBtn.isBordered = false
-        closeBtn.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Dismiss")
+        let closeBtn = makeIconBtn(symbol: "xmark", tooltip: "Dismiss", frame: NSRect(x: toastW - 30, y: toastH - 32, width: 22, height: 22)) { [weak self] in
+            self?.dismiss()
+        }
         closeBtn.contentTintColor = NSColor.white.withAlphaComponent(0.65)
-        let closeAction = ClosureAction { [weak self] in self?.dismiss() }
-        closeBtn.target = closeAction
-        closeBtn.action = #selector(ClosureAction.invoke)
-        objc_setAssociatedObject(closeBtn, "action", closeAction, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-        container.addSubview(closeBtn)
+        card.addSubview(closeBtn)
 
         // Draggable / clickable thumbnail preview
-        let thumbFrame = NSRect(x: 12, y: 42, width: toastW - 24, height: toastH - 76)
+        let thumbFrame = NSRect(x: 12, y: 42, width: toastW - 24, height: toastH - 78)
         let filename = AutoSaveStore.makeTimestampFilename(for: document.createdAt, ext: "png")
         let thumb = DraggableThumbnailView(frame: thumbFrame, document: document, filename: filename)
         thumb.onClick = { [weak self] in
             self?.dismiss()
             onOpenEditor()
         }
-        container.addSubview(thumb)
+        card.addSubview(thumb)
 
-        // Bottom metadata + quick actions
-        let dimsLabel = NSTextField(labelWithString: "\(document.baseImage.width)×\(document.baseImage.height)")
+        // Subtle footer: dimensions on left + crisp icon-only action strip on right
+        let dimsLabel = NSTextField(labelWithString: "\(document.baseImage.width) × \(document.baseImage.height)")
         dimsLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        dimsLabel.textColor = NSColor.white.withAlphaComponent(0.68)
-        dimsLabel.frame = NSRect(x: 12, y: 12, width: 110, height: 18)
-        container.addSubview(dimsLabel)
+        dimsLabel.textColor = NSColor.white.withAlphaComponent(0.60)
+        dimsLabel.frame = NSRect(x: 14, y: 12, width: 112, height: 16)
+        card.addSubview(dimsLabel)
 
-        let editBtn = makeToastButton(title: "Edit", frame: NSRect(x: toastW - 180, y: 8, width: 48, height: 24)) { [weak self] in
-            self?.dismiss()
-            onOpenEditor()
-        }
-        let copy1xBtn = makeToastButton(title: "1×", frame: NSRect(x: toastW - 126, y: 8, width: 42, height: 24)) {
-            onCopy1x()
-            titleField.stringValue = "Copied at 1×!"
-        }
-        copy1xBtn.toolTip = "Copy downscaled 1× PNG for Slack / Web / Docs"
+        let actions: [(String, String, () -> Void)] = [
+            ("pencil", "Annotate in Editor", { [weak self] in self?.dismiss(); onOpenEditor() }),
+            ("pin", "Pin to Screen", { [weak self] in self?.dismiss(); onPin() }),
+            ("1.square", "Copy at 1× Scale (Slack / Web)", { onCopy1x(); titleField.stringValue = "Copied at 1× scale!" }),
+            ("text.viewfinder", "Copy Text / Scan QR", { [weak self] in self?.dismiss(); onOCR() }),
+            ("square.and.arrow.down", "Save As…", { [weak self] in self?.dismiss(); onSaveAs() }),
+        ]
 
-        let saveBtn = makeToastButton(title: "Save…", frame: NSRect(x: toastW - 78, y: 8, width: 66, height: 24)) { [weak self] in
-            self?.dismiss()
-            onSaveAs()
-        }
-        container.addSubview(editBtn)
-        container.addSubview(copy1xBtn)
-        container.addSubview(saveBtn)
-
-        // Position bottom-right on the snip's screen (above Dock / safe margin).
-        let targetScreen: NSScreen?
-        if let geom = displayGeometry {
-            targetScreen = NSScreen.screens.first { screen in
-                (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == geom.displayID
-            } ?? NSScreen.screens.first
-        } else {
-            targetScreen = NSScreen.screens.first
+        var x = toastW - 12 - CGFloat(actions.count) * 30
+        for (symbol, tip, handler) in actions {
+            let btn = makeIconBtn(symbol: symbol, tooltip: tip, frame: NSRect(x: x, y: 8, width: 26, height: 26), handler: handler)
+            card.addSubview(btn)
+            x += 30
         }
 
-        let visible = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-        let origin = NSPoint(x: visible.maxX - toastW - 18, y: visible.minY + 18)
-
-        let p = ToastPanel(contentRect: NSRect(origin: origin, size: NSSize(width: toastW, height: toastH)))
-        p.contentView = container
-        p.orderFrontRegardless()
-        panel = p
-
+        presentCard(card, width: toastW, height: toastH, on: displayGeometry)
         scheduleDismiss(after: dismissDelaySeconds)
+    }
+
+    /// Shows a compact frosted confirmation toast (used by Instant OCR / QR Capture).
+    func showBanner(title: String, subtitle: String, symbol: String, displayGeometry: DisplayGeometry?) {
+        dismiss()
+
+        let w: CGFloat = 312
+        let h: CGFloat = 68
+        let card = ToastVisualCardView(frame: NSRect(x: 0, y: 0, width: w, height: h))
+
+        let icon = NSImageView(frame: NSRect(x: 14, y: 21, width: 24, height: 24))
+        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        icon.contentTintColor = .controlAccentColor
+        card.addSubview(icon)
+
+        let titleField = NSTextField(labelWithString: title)
+        titleField.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        titleField.textColor = .white
+        titleField.frame = NSRect(x: 46, y: 36, width: w - 80, height: 17)
+        card.addSubview(titleField)
+
+        let subField = NSTextField(labelWithString: subtitle)
+        subField.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        subField.textColor = NSColor.white.withAlphaComponent(0.72)
+        subField.lineBreakMode = .byTruncatingTail
+        subField.frame = NSRect(x: 46, y: 15, width: w - 80, height: 16)
+        card.addSubview(subField)
+
+        let closeBtn = makeIconBtn(symbol: "xmark", tooltip: "Dismiss", frame: NSRect(x: w - 30, y: h - 30, width: 22, height: 22)) { [weak self] in
+            self?.dismiss()
+        }
+        card.addSubview(closeBtn)
+
+        presentCard(card, width: w, height: h, on: displayGeometry)
+        scheduleDismiss(after: 3.8)
     }
 
     func dismiss() {
@@ -310,6 +362,25 @@ final class ThumbnailToastController {
             p.close()
             panel = nil
         }
+    }
+
+    private func presentCard(_ card: NSView, width: CGFloat, height: CGFloat, on displayGeometry: DisplayGeometry?) {
+        let targetScreen: NSScreen?
+        if let geom = displayGeometry {
+            targetScreen = NSScreen.screens.first { screen in
+                (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == geom.displayID
+            } ?? NSScreen.screens.first
+        } else {
+            targetScreen = NSScreen.screens.first
+        }
+
+        let visible = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let origin = NSPoint(x: visible.maxX - width - 18, y: visible.minY + 18)
+
+        let p = ToastPanel(contentRect: NSRect(origin: origin, size: NSSize(width: width, height: height)))
+        p.contentView = card
+        p.orderFrontRegardless()
+        panel = p
     }
 
     private func scheduleDismiss(after seconds: Double) {
@@ -325,12 +396,10 @@ final class ThumbnailToastController {
         }
     }
 
-    private func makeToastButton(title: String, frame: NSRect, handler: @escaping () -> Void) -> NSButton {
-        let btn = NSButton(title: title, target: nil, action: nil)
-        btn.frame = frame
-        btn.bezelStyle = .rounded
-        btn.controlSize = .small
-        btn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+    private func makeIconBtn(symbol: String, tooltip: String, frame: NSRect, handler: @escaping () -> Void) -> SubtleIconButton {
+        let btn = SubtleIconButton(frame: frame)
+        btn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+        btn.toolTip = tooltip
         let action = ClosureAction(handler)
         btn.target = action
         btn.action = #selector(ClosureAction.invoke)

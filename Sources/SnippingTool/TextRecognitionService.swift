@@ -13,31 +13,80 @@ enum TextRecognitionError: Error, LocalizedError {
         case .analyzerUnavailable:
             return "Live Text analysis is not supported on this Mac."
         case .noTextFound:
-            return "No text was detected in this snip."
+            return "No text or QR code was detected in this snip."
         }
     }
 }
 
-/// Runs all OCR and data-detection requests exclusively on flattened rendered images
+enum QuickRedactCategory: String, CaseIterable {
+    case all = "All (Emails, Phones & URLs)"
+    case emails = "Emails Only"
+    case phones = "Phone Numbers Only"
+    case urls = "URLs / Links Only"
+}
+
+/// Runs all OCR, QR barcode, and data-detection requests exclusively on flattened rendered images
 /// (never raw un-redacted base images) so redacted text can never leak.
 final class TextRecognitionService {
     private let analyzer = ImageAnalyzer()
 
-    /// Extracts full text transcript via VisionKit `ImageAnalyzer` (Phase 2 Copy All Text).
-    func extractTranscript(from flattenedImage: CGImage) async throws -> String {
+    /// Extracts full text transcript via VisionKit `ImageAnalyzer` (optionally collapsing single line breaks).
+    func extractTranscript(from flattenedImage: CGImage, removeLineBreaks: Bool = false) async throws -> String {
         guard ImageAnalyzer.isSupported else {
             throw TextRecognitionError.analyzerUnavailable
         }
         let config = ImageAnalyzer.Configuration([.text])
         let analysis = try await analyzer.analyze(flattenedImage, orientation: .up, configuration: config)
-        let text = analysis.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = analysis.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
             throw TextRecognitionError.noTextFound
+        }
+        if removeLineBreaks {
+            // Preserve paragraph breaks (double newlines), collapse single line wraps to spaces.
+            text = text
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .components(separatedBy: "\n\n")
+                .map { $0.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "  ", with: " ") }
+                .joined(separator: "\n\n")
         }
         return text
     }
 
-    /// Produces a full `ImageAnalysis` for `ImageAnalysisOverlayView` (Phase 3 Interactive Live Text).
+    /// Detects QR codes first (`VNDetectBarcodesRequest`); falls back to OCR transcript.
+    func extractTextOrQR(
+        from flattenedImage: CGImage,
+        removeLineBreaks: Bool = false
+    ) async throws -> (text: String, isQR: Bool) {
+        if let qr = await Self.detectFirstQRPayload(in: flattenedImage), !qr.isEmpty {
+            return (qr, true)
+        }
+        let text = try await extractTranscript(from: flattenedImage, removeLineBreaks: removeLineBreaks)
+        return (text, false)
+    }
+
+    /// Detects QR code payload if present in the flattened image.
+    func detectQRCode(in flattenedImage: CGImage) async -> String? {
+        await Self.detectFirstQRPayload(in: flattenedImage)
+    }
+
+    private nonisolated static func detectFirstQRPayload(in flattenedImage: CGImage) async -> String? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let request = VNDetectBarcodesRequest()
+                request.symbologies = [.qr, .aztec, .dataMatrix]
+                let handler = VNImageRequestHandler(cgImage: flattenedImage, orientation: .up, options: [:])
+                do {
+                    try handler.perform([request])
+                    let payload = request.results?.compactMap { $0.payloadStringValue }.first
+                    continuation.resume(returning: payload)
+                } catch {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    /// Produces a full `ImageAnalysis` for `ImageAnalysisOverlayView` (Interactive Live Text).
     func analyzeForLiveText(_ flattenedImage: CGImage) async throws -> ImageAnalysis {
         guard ImageAnalyzer.isSupported else {
             throw TextRecognitionError.analyzerUnavailable
@@ -46,18 +95,20 @@ final class TextRecognitionService {
         return try await analyzer.analyze(flattenedImage, orientation: .up, configuration: config)
     }
 
-    /// Detects bounding boxes of emails, phone numbers, and URLs in `flattenedImage`
+    /// Detects bounding boxes of emails, phone numbers, and/or URLs in `flattenedImage`
     /// using Vision `VNRecognizeTextRequest` + `NSDataDetector`, returning rects in top-left
     /// `SnipPixel` coordinates (offset by `cropOrigin` so they map cleanly into `SnipDocument`).
     func detectQuickRedactRects(
         in flattenedImage: CGImage,
+        category: QuickRedactCategory = .all,
         cropOrigin: CGPoint = .zero
     ) async throws -> [CGRect] {
-        try await Self.runQuickRedactDetection(in: flattenedImage, cropOrigin: cropOrigin)
+        try await Self.runQuickRedactDetection(in: flattenedImage, category: category, cropOrigin: cropOrigin)
     }
 
     private nonisolated static func runQuickRedactDetection(
         in flattenedImage: CGImage,
+        category: QuickRedactCategory,
         cropOrigin: CGPoint
     ) async throws -> [CGRect] {
         try await withCheckedThrowingContinuation { continuation in
@@ -74,7 +125,6 @@ final class TextRecognitionService {
                         types: NSTextCheckingResult.CheckingType.link.rawValue
                             | NSTextCheckingResult.CheckingType.phoneNumber.rawValue
                     )
-                    // Additional lightweight email regex fallback (covers plain emails NSDataDetector may treat as mailto links).
                     let emailRegex = try NSRegularExpression(
                         pattern: #"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}"#,
                         options: [.caseInsensitive]
@@ -91,11 +141,26 @@ final class TextRecognitionService {
 
                         var matchedRanges: [NSRange] = []
                         for match in detector.matches(in: str, options: [], range: fullNSRange) {
-                            matchedRanges.append(match.range)
-                        }
-                        for match in emailRegex.matches(in: str, options: [], range: fullNSRange) {
-                            if !matchedRanges.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) {
+                            let isEmail = match.url?.scheme?.lowercased() == "mailto"
+                            let isPhone = match.resultType == .phoneNumber
+                            let isURL = match.resultType == .link && !isEmail
+                            let keep: Bool
+                            switch category {
+                            case .all: keep = true
+                            case .emails: keep = isEmail
+                            case .phones: keep = isPhone
+                            case .urls: keep = isURL
+                            }
+                            if keep {
                                 matchedRanges.append(match.range)
+                            }
+                        }
+
+                        if category == .all || category == .emails {
+                            for match in emailRegex.matches(in: str, options: [], range: fullNSRange) {
+                                if !matchedRanges.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) {
+                                    matchedRanges.append(match.range)
+                                }
                             }
                         }
 

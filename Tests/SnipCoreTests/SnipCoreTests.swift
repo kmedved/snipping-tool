@@ -440,4 +440,90 @@ struct RendererAndAnnotationTests {
         let differentSize = makeSolidImage(width: 5, height: 4, color: .white)
         #expect(WindowCornerMask.applyCornerAlphaMask(frozenRGB: frozen, liveAlphaSource: differentSize) == nil)
     }
+
+    @Test("Counter, Spotlight, Pixelate, Magnifier (post-redaction safe), and Backdrop render cleanly")
+    func extendedAnnotationsAndBackdrop() throws {
+        let base = try #require(ImageEncoder.makeTestPatternImage(width: 200, height: 200))
+        let doc = SnipDocument(
+            baseImage: base,
+            scaleFactor: 2.0,
+            captureMode: .rectangle,
+            annotations: [
+                .pixelate(id: UUID(), rect: CGRect(x: 10, y: 10, width: 60, height: 60), blockSizePx: 12),
+                .spotlight(id: UUID(), rect: CGRect(x: 80, y: 80, width: 80, height: 80)),
+                .counter(id: UUID(), center: CGPoint(x: 40, y: 140), number: 1, color: .blue, radiusPx: 18),
+                .redact(id: UUID(), rect: CGRect(x: 100, y: 100, width: 40, height: 40), color: .black),
+                .magnifier(id: UUID(), center: CGPoint(x: 120, y: 120), radiusPx: 26, zoom: 2.0),
+            ],
+            backdrop: .ocean
+        )
+        #expect(doc.nextCounterNumber == 2)
+        let content = try #require(DocumentRenderer.renderContent(doc))
+        #expect(content.width == 200)
+        #expect(content.height == 200)
+        // Center of redaction inside magnifier must stay solid black (no secret bleed!)
+        let redactedCenter = try pixelRGB(in: content, x: 120, y: 120)
+        #expect(redactedCenter == (0, 0, 0, 255))
+
+        let framed = try #require(DocumentRenderer.render(doc))
+        #expect(framed.width > 200)
+        #expect(framed.height > 200)
+        #expect(CGSize(width: framed.width, height: framed.height) == doc.pixelSize)
+    }
+
+    @Test("Cut Out horizontal & vertical strips and Composite side-by-side")
+    func cutOutAndComposite() throws {
+        let base = try #require(ImageEncoder.makeTestPatternImage(width: 100, height: 100))
+        let cutH = try #require(ImageTransforms.cutOutHorizontalStrip(from: base, minY: 30, maxY: 60))
+        #expect(cutH.width == 100)
+        #expect(cutH.height == 70)
+
+        let cutV = try #require(ImageTransforms.cutOutVerticalStrip(from: base, minX: 20, maxX: 50))
+        #expect(cutV.width == 70)
+        #expect(cutV.height == 100)
+
+        let combined = try #require(ImageTransforms.composite(primary: base, addition: cutH, direction: .right, gapPx: 10))
+        #expect(combined.width == 210)
+        #expect(combined.height == 100)
+    }
+
+    @Test("ScrollStitcher detects exact vertical overlap and stitches seamless tall image")
+    func scrollStitcherAccuracy() throws {
+        // Generate a tall textured synthetic 120x360 image with unique horizontal stripes
+        let w = 120, fullH = 360
+        var bytes = [UInt8](repeating: 255, count: w * fullH * 4)
+        for y in 0..<fullH {
+            for x in 0..<w {
+                let idx = (y * w + x) * 4
+                bytes[idx] = UInt8((y * 3 + x) % 256)
+                bytes[idx + 1] = UInt8(((y / 7) * 53 + x * 2) % 256)
+                bytes[idx + 2] = UInt8(((y * 11 + x * 5) ^ 0x5A) % 256)
+                bytes[idx + 3] = 255
+            }
+        }
+        let provider = try #require(CGDataProvider(data: Data(bytes) as CFData))
+        let tall = try #require(CGImage(
+            width: w, height: fullH, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
+            space: ImageEncoder.sRGBColorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        ))
+
+        // Slice 3 overlapping 120x180 viewport windows scrolled down by 90px each (0..180, 90..270, 180..360)
+        let f1 = try #require(tall.cropping(to: CGRect(x: 0, y: 0, width: w, height: 180)))
+        let f2 = try #require(tall.cropping(to: CGRect(x: 0, y: 90, width: w, height: 180)))
+        let f3 = try #require(tall.cropping(to: CGRect(x: 0, y: 180, width: w, height: 180)))
+
+        let stitcher = ScrollStitcher()
+        #expect(stitcher.appendFrame(f1).appendedNewRows == 180)
+        #expect(stitcher.appendFrame(f1).appendedNewRows == 0) // duplicate ignored
+        #expect(stitcher.appendFrame(f2).appendedNewRows == 90)
+        #expect(stitcher.appendFrame(f3).appendedNewRows == 90)
+
+        let stitched = try #require(stitcher.makeStitchedImage())
+        #expect(stitched.width == w)
+        #expect(stitched.height == fullH)
+        let diff = ImageEncoder.compareImages(tall, stitched, tolerance: 0)
+        #expect(diff.maxChannelDelta == 0)
+    }
 }

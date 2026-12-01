@@ -77,6 +77,13 @@ public enum ImageEncoder {
         guard scaleFactor > 1.01 else { return image }
         let targetWidth = max(1, Int((CGFloat(image.width) / scaleFactor).rounded()))
         let targetHeight = max(1, Int((CGFloat(image.height) / scaleFactor).rounded()))
+        return resize(image, width: targetWidth, height: targetHeight)
+    }
+
+    /// Resizes an sRGB image to exact pixel dimensions with high-quality interpolation.
+    public static func resize(_ image: CGImage, width targetWidth: Int, height targetHeight: Int) -> CGImage? {
+        guard targetWidth >= 1, targetHeight >= 1 else { return nil }
+        if image.width == targetWidth && image.height == targetHeight { return image }
 
         let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
         guard let ctx = CGContext(

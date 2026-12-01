@@ -262,6 +262,40 @@ final class SelfTestRunner {
                 }
             }
 
+            // 7. Capture Snipping Tool's own redesigned Editor window (synthetic content only) for visual QA.
+            let previewSettings = SettingsStore()
+            let previewAutoSave = AutoSaveStore(settings: previewSettings)
+            let previewEditor = EditorWindowController(
+                settings: previewSettings,
+                autoSaveStore: previewAutoSave,
+                clipboardService: clipboardService
+            )
+            if let synthImg = ImageEncoder.makeTestPatternImage(width: 960, height: 600) {
+                let sampleDoc = SnipDocument(
+                    baseImage: synthImg,
+                    scaleFactor: 2.0,
+                    captureMode: .rectangle,
+                    annotations: [
+                        .shape(id: UUID(), kind: .arrow, start: CGPoint(x: 120, y: 120), end: CGPoint(x: 340, y: 240), color: .white, lineWidthPx: 8, filled: false),
+                        .counter(id: UUID(), center: CGPoint(x: 110, y: 110), number: 1, color: .blue, radiusPx: 26),
+                        .counter(id: UUID(), center: CGPoint(x: 560, y: 200), number: 2, color: .orange, radiusPx: 26),
+                        .magnifier(id: UUID(), center: CGPoint(x: 720, y: 420), radiusPx: 80, zoom: 2.2),
+                    ]
+                )
+                previewEditor.openDocument(sampleDoc, autoSavedURL: nil, copiedChangeCount: 1)
+                try? await Task.sleep(for: .milliseconds(300))
+                if let win = previewEditor.nsWindow {
+                    await captureEngine.refreshWindowsForIsolatedCapture()
+                    if let uiShot = try? await captureEngine.captureIsolatedWindow(windowID: CGWindowID(win.windowNumber)),
+                       let png = ImageEncoder.encodePNG(uiShot, scaleFactor: primary.scaleFactor)
+                    {
+                        try? ImageEncoder.writeAtomically(png, to: outDir.appendingPathComponent("editor_ui_preview.png"))
+                    }
+                    win.orderOut(nil)
+                    win.close()
+                }
+            }
+
             let expectedDPI = Double(72.0 * primary.scaleFactor)
             let dpiOK = pbDPI.map { abs($0.dpiWidth - expectedDPI) < 0.5 && abs($0.dpiHeight - expectedDPI) < 0.5 } ?? false
             // macOS Pasteboard automatically synthesizes legacy compatibility aliases (e.g. Apple PNG / TIFF)

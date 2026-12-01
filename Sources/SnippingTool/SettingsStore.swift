@@ -157,6 +157,14 @@ final class SettingsStore {
         didSet { defaults.set(windowCaptureIsolatedDefault, forKey: Keys.windowCaptureIsolatedDefault) }
     }
 
+    var escCopiesAndClosesEditor: Bool {
+        didSet { defaults.set(escCopiesAndClosesEditor, forKey: Keys.escCopiesAndClosesEditor) }
+    }
+
+    var ocrRemoveLineBreaks: Bool {
+        didSet { defaults.set(ocrRemoveLineBreaks, forKey: Keys.ocrRemoveLineBreaks) }
+    }
+
     var launchAtLoginEnabled: Bool = false
     var launchAtLoginError: String?
 
@@ -172,6 +180,8 @@ final class SettingsStore {
         static let autoSaveEnabled = "settings.autoSaveEnabled"
         static let autoSaveFolderPath = "settings.autoSaveFolderPath"
         static let windowCaptureIsolatedDefault = "settings.windowCaptureIsolatedDefault"
+        static let escCopiesAndClosesEditor = "settings.escCopiesAndClosesEditor"
+        static let ocrRemoveLineBreaks = "settings.ocrRemoveLineBreaks"
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -209,6 +219,8 @@ final class SettingsStore {
         self.autoSaveEnabled = defaults.object(forKey: Keys.autoSaveEnabled) as? Bool ?? true
         self.autoSaveFolderPath = defaults.string(forKey: Keys.autoSaveFolderPath) ?? Self.defaultAutoSaveFolderPath()
         self.windowCaptureIsolatedDefault = defaults.object(forKey: Keys.windowCaptureIsolatedDefault) as? Bool ?? false
+        self.escCopiesAndClosesEditor = defaults.object(forKey: Keys.escCopiesAndClosesEditor) as? Bool ?? false
+        self.ocrRemoveLineBreaks = defaults.object(forKey: Keys.ocrRemoveLineBreaks) as? Bool ?? false
 
         refreshLaunchAtLoginStatus()
     }

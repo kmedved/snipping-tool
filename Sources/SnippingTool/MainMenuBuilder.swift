@@ -5,13 +5,17 @@ enum MainMenuBuilder {
         appName: String = "Snipping Tool",
         onNewSnip: Selector,
         onNewTab: Selector,
+        onOpenFile: Selector,
+        onOpenClipboard: Selector,
         onSaveAs: Selector,
+        onPin: Selector,
         onCopy: Selector,
         onCopy1x: Selector,
         onZoomIn: Selector,
         onZoomOut: Selector,
         onZoomFit: Selector,
         onZoomActual: Selector,
+        onOpenLibrary: Selector,
         onOpenSettings: Selector,
         target: AnyObject
     ) {
@@ -42,6 +46,17 @@ enum MainMenuBuilder {
         let newTabItem = fileMenu.addItem(withTitle: "New Tab", action: onNewTab, keyEquivalent: "t")
         newTabItem.target = target
         fileMenu.addItem(.separator())
+        let openFileItem = fileMenu.addItem(withTitle: "Open File…", action: onOpenFile, keyEquivalent: "o")
+        openFileItem.target = target
+        let openClipItem = fileMenu.addItem(withTitle: "Open from Clipboard", action: onOpenClipboard, keyEquivalent: "v")
+        openClipItem.keyEquivalentModifierMask = [.command, .shift]
+        openClipItem.target = target
+        let libItem = fileMenu.addItem(withTitle: "Library Gallery…", action: onOpenLibrary, keyEquivalent: "l")
+        libItem.keyEquivalentModifierMask = [.command, .shift]
+        libItem.target = target
+        fileMenu.addItem(.separator())
+        let pinItem = fileMenu.addItem(withTitle: "Pin to Screen", action: onPin, keyEquivalent: "p")
+        pinItem.target = target
         let saveItem = fileMenu.addItem(withTitle: "Save As…", action: onSaveAs, keyEquivalent: "s")
         saveItem.target = target
         fileMenu.addItem(.separator())
@@ -49,7 +64,7 @@ enum MainMenuBuilder {
         fileMenuItem.submenu = fileMenu
         mainMenu.addItem(fileMenuItem)
 
-        // Edit menu (required for Cmd+Z/X/C/V/A in text fields and the Text tool)
+        // Edit menu
         let editMenuItem = NSMenuItem()
         let editMenu = NSMenu(title: "Edit")
         editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
@@ -67,7 +82,7 @@ enum MainMenuBuilder {
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
-        // View menu (zoom controls)
+        // View menu
         let viewMenuItem = NSMenuItem()
         let viewMenu = NSMenu(title: "View")
         let zoomIn = viewMenu.addItem(withTitle: "Zoom In", action: onZoomIn, keyEquivalent: "+")
@@ -81,7 +96,7 @@ enum MainMenuBuilder {
         viewMenuItem.submenu = viewMenu
         mainMenu.addItem(viewMenuItem)
 
-        // Window menu (required for native NSWindow tabbing)
+        // Window menu
         let windowMenuItem = NSMenuItem()
         let windowMenu = NSMenu(title: "Window")
         windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")

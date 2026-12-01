@@ -37,8 +37,42 @@ public struct SRGBColor: Equatable, Hashable, Codable, Sendable {
     public static let white = SRGBColor(r: 1.0, g: 1.0, b: 1.0)
     public static let black = SRGBColor(r: 0.0, g: 0.0, b: 0.0)
 
-    public static let penPalette: [SRGBColor] = [.red, .orange, .yellow, .green, .blue, .purple, .white, .black]
-    public static let highlighterPalette: [SRGBColor] = [.yellow, .green, .cyan, .pink, .orange]
+    public static let penPalette: [SRGBColor] = [
+        .red, .orange, .yellow, .green, .cyan, .blue,
+        .purple, .pink, .white, SRGBColor(r: 0.55, g: 0.57, b: 0.62), SRGBColor(r: 0.24, g: 0.25, b: 0.28), .black,
+    ]
+    public static let highlighterPalette: [SRGBColor] = [.yellow, .green, .cyan, .pink, .orange, .purple]
+}
+
+public enum BackdropPreset: String, CaseIterable, Codable, Equatable, Hashable, Sendable {
+    case none
+    case ocean
+    case sunset
+    case aurora
+    case slate
+    case softLight
+
+    public var displayName: String {
+        switch self {
+        case .none: return "None"
+        case .ocean: return "Ocean"
+        case .sunset: return "Sunset"
+        case .aurora: return "Aurora"
+        case .slate: return "Slate"
+        case .softLight: return "Clean Light"
+        }
+    }
+
+    public var gradientColors: (SRGBColor, SRGBColor) {
+        switch self {
+        case .none: return (.black, .black)
+        case .ocean: return (SRGBColor(r: 0.10, g: 0.38, b: 0.88), SRGBColor(r: 0.08, g: 0.66, b: 0.78))
+        case .sunset: return (SRGBColor(r: 0.94, g: 0.36, b: 0.34), SRGBColor(r: 0.96, g: 0.66, b: 0.26))
+        case .aurora: return (SRGBColor(r: 0.42, g: 0.24, b: 0.86), SRGBColor(r: 0.16, g: 0.68, b: 0.72))
+        case .slate: return (SRGBColor(r: 0.16, g: 0.18, b: 0.23), SRGBColor(r: 0.27, g: 0.30, b: 0.38))
+        case .softLight: return (SRGBColor(r: 0.92, g: 0.94, b: 0.97), SRGBColor(r: 0.84, g: 0.88, b: 0.94))
+        }
+    }
 }
 
 public enum HighlighterBlendMode: String, Codable, Equatable, Hashable, Sendable {
@@ -71,6 +105,10 @@ public enum Annotation: Identifiable, Equatable, Sendable {
     case highlighter(id: UUID, points: [CGPoint], color: SRGBColor, lineWidthPx: CGFloat, blendMode: HighlighterBlendMode)
     case shape(id: UUID, kind: ShapeKind, start: CGPoint, end: CGPoint, color: SRGBColor, lineWidthPx: CGFloat, filled: Bool)
     case text(id: UUID, origin: CGPoint, text: String, color: SRGBColor, fontSizePx: CGFloat, hasBackdrop: Bool)
+    case counter(id: UUID, center: CGPoint, number: Int, color: SRGBColor, radiusPx: CGFloat)
+    case pixelate(id: UUID, rect: CGRect, blockSizePx: CGFloat)
+    case spotlight(id: UUID, rect: CGRect)
+    case magnifier(id: UUID, center: CGPoint, radiusPx: CGFloat, zoom: CGFloat)
     case redact(id: UUID, rect: CGRect, color: SRGBColor)
 
     public var id: UUID {
@@ -79,6 +117,10 @@ public enum Annotation: Identifiable, Equatable, Sendable {
         case .highlighter(let id, _, _, _, _): return id
         case .shape(let id, _, _, _, _, _, _): return id
         case .text(let id, _, _, _, _, _): return id
+        case .counter(let id, _, _, _, _): return id
+        case .pixelate(let id, _, _): return id
+        case .spotlight(let id, _): return id
+        case .magnifier(let id, _, _, _): return id
         case .redact(let id, _, _): return id
         }
     }
@@ -127,7 +169,10 @@ public enum Annotation: Identifiable, Equatable, Sendable {
                 height: max(fontSizePx * 1.2, size.height) + pad * 2
             )
 
-        case .redact(_, let rect, _):
+        case .counter(_, let center, _, _, let radiusPx), .magnifier(_, let center, let radiusPx, _):
+            return CGRect(x: center.x - radiusPx, y: center.y - radiusPx, width: radiusPx * 2, height: radiusPx * 2)
+
+        case .pixelate(_, let rect, _), .spotlight(_, let rect), .redact(_, let rect, _):
             return rect.standardized
         }
     }
@@ -157,6 +202,25 @@ public enum Annotation: Identifiable, Equatable, Sendable {
                 fontSizePx: fontSizePx,
                 hasBackdrop: hasBackdrop
             )
+        case .counter(let id, let center, let number, let color, let radiusPx):
+            return .counter(
+                id: id,
+                center: CGPoint(x: center.x + delta.x, y: center.y + delta.y),
+                number: number,
+                color: color,
+                radiusPx: radiusPx
+            )
+        case .pixelate(let id, let rect, let blockSizePx):
+            return .pixelate(id: id, rect: rect.offsetBy(dx: delta.x, dy: delta.y), blockSizePx: blockSizePx)
+        case .spotlight(let id, let rect):
+            return .spotlight(id: id, rect: rect.offsetBy(dx: delta.x, dy: delta.y))
+        case .magnifier(let id, let center, let radiusPx, let zoom):
+            return .magnifier(
+                id: id,
+                center: CGPoint(x: center.x + delta.x, y: center.y + delta.y),
+                radiusPx: radiusPx,
+                zoom: zoom
+            )
         case .redact(let id, let rect, let color):
             return .redact(id: id, rect: rect.offsetBy(dx: delta.x, dy: delta.y), color: color)
         }
@@ -182,7 +246,7 @@ public enum Annotation: Identifiable, Equatable, Sendable {
                     (.bottomRight, CGPoint(x: r.maxX, y: r.maxY)),
                 ]
             }
-        case .redact(_, let rect, _):
+        case .pixelate(_, let rect, _), .spotlight(_, let rect), .redact(_, let rect, _):
             let r = rect.standardized
             return [
                 (.topLeft, CGPoint(x: r.minX, y: r.minY)),
@@ -190,7 +254,9 @@ public enum Annotation: Identifiable, Equatable, Sendable {
                 (.bottomLeft, CGPoint(x: r.minX, y: r.maxY)),
                 (.bottomRight, CGPoint(x: r.maxX, y: r.maxY)),
             ]
-        case .pen, .highlighter, .text:
+        case .magnifier(_, let center, let radiusPx, _):
+            return [(.bottomRight, CGPoint(x: center.x + radiusPx, y: center.y))]
+        case .pen, .highlighter, .text, .counter:
             return []
         }
     }
@@ -221,10 +287,17 @@ public enum Annotation: Identifiable, Equatable, Sendable {
                     filled: filled
                 )
             }
+        case .pixelate(let id, let rect, let blockSizePx):
+            return .pixelate(id: id, rect: Self.resizeRect(rect.standardized, handle: handle, to: point), blockSizePx: blockSizePx)
+        case .spotlight(let id, let rect):
+            return .spotlight(id: id, rect: Self.resizeRect(rect.standardized, handle: handle, to: point))
+        case .magnifier(let id, let center, _, let zoom):
+            let newRadius = max(24, hypot(point.x - center.x, point.y - center.y))
+            return .magnifier(id: id, center: center, radiusPx: newRadius, zoom: zoom)
         case .redact(let id, let rect, let color):
             let updated = Self.resizeRect(rect.standardized, handle: handle, to: point)
             return .redact(id: id, rect: updated, color: color)
-        case .pen, .highlighter, .text:
+        case .pen, .highlighter, .text, .counter:
             return self
         }
     }
@@ -321,7 +394,10 @@ public enum Annotation: Identifiable, Equatable, Sendable {
                 return false
             }
 
-        case .text, .redact:
+        case .counter(_, let center, _, _, let circleRadius), .magnifier(_, let center, let circleRadius, _):
+            return StrokeGeometry.distancePointToSegment(center, a, b) <= circleRadius + radiusPx
+
+        case .text, .pixelate, .spotlight, .redact:
             return boundingBox.insetBy(dx: -radiusPx, dy: -radiusPx).intersects(segBounds)
         }
     }

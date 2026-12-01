@@ -1,29 +1,34 @@
 # Snipping Tool (macOS)
 
-A fast, native macOS Swift (AppKit + SwiftUI + ScreenCaptureKit + VisionKit) implementation of the Windows 11 Snipping Tool — built with Swift Package Manager and Xcode Command Line Tools (no full Xcode install required).
+A fast, native macOS Swift (AppKit + SwiftUI + ScreenCaptureKit + VisionKit) recreation of the **Windows 11 Snipping Tool UI** packed with Shottr's best power-user features — built with Swift Package Manager and Xcode Command Line Tools (no full Xcode install required).
 
-## Highlights
-- **Instant Freeze-Frame Capture (~25–30 ms warm):** Captures all connected displays via `SCScreenshotManager.captureScreenshot` in display color space with a pixel-identical borderless overlay (`0` channel delta verified).
-- **4 Capture Modes:** Rectangle (dimensions badge, `Space`-drag to reposition, `Shift` square lock, precision zoom loupe), Freeform lasso (transparent nonzero-winding PNG), Window (instant frozen crop with automatic rounded-corner cleanup + `⌥`-click for live isolated window), and Full Screen.
-- **Delay Timer:** `0s`, `3s`, `5s`, or `10s` countdown with a non-activating HUD and menu bar ticker (cancel anytime by pressing the snip hotkey again or clicking `✕`).
-- **Speed-First Post-Snip Flow:** Copies PNG immediately via an early-fulfilled `nonisolated` pasteboard provider (`pHYs` DPI metadata + **"Copy at 1×"** toggle/`⌥⌘C` for Slack, Chrome & Docs), auto-saves to `~/Pictures/Screenshots`, keeps a 20-item **Recents** menu, and shows a non-activating floating thumbnail toast (click to edit, drag to drop PNG directly into any app).
-- **Non-Destructive Single-Renderer Markup & Crop Editor:** Ballpoint Pen, adaptive light/dark Highlighter (Multiply on light, Screen ×0.38 on dark, single transparency layer so overlaps never double-darken), Whole-Stroke Eraser (never deletes redactions), Arrow / Line / Rectangle / Ellipse, in-place Text, Solid Black Redact, Crop, Click-Select / Move / Resize / Delete, Zoom/Pan, Undo/Redo, Share sheet, Drag-out PNG, and native macOS window tabs (`⌘T`).
-- **Windows 11 Smart Features:** One-click **Copy Text** (`VisionKit.ImageAnalyzer`), interactive **Live Text** overlay (`ImageAnalysisOverlayView`), one-click **Quick Redact** (auto-detects & blacks out emails, phone numbers, and URLs via `Vision` + `NSDataDetector`), and **Eyedropper** (in-snip pixel sampler + system-wide `NSColorSampler`).
+## Features
+- **Windows 11 Snipping Tool UI:** Single calm 48pt top command bar (`+ New`, Mode, Delay, icon-only markup tools with color-indicator underlines and flyout popovers, contextual Text Actions & Crop pills, subtle footer bar), styled keycap empty state with miniature recent thumbnails, translucent HUD capture pill, and frosted notification toast.
+- **6 Capture Modes:** Rectangle (`1`, hold `⌥` for 4× pixel/HEX zoom loupe), Freeform lasso (`2`), Window (`3`, frozen crop with automatic rounded-corner alpha cleanup + `⌥`-click for live isolated window), Full Screen (`4`), **Manual Scrolling Capture** (`5`, zero Accessibility permissions needed), and **Instant OCR / QR Scan** (`6`).
+- **Speed-First Post-Snip Loop:** Left-click the menu bar scissors icon (or press `⌘⇧2`) to snip immediately; right-click for the menu. Copies PNG instantly via an early-fulfilled `nonisolated` pasteboard provider (`pHYs` DPI + **"Copy at 1×"** / `⌥⌘C` for Slack/Web/Docs), auto-saves to `~/Pictures/Screenshots`, and shows a frosted thumbnail toast (click to edit, drag to drop PNG, quick Pin / 1× / OCR / Save).
+- **Full Non-Destructive Markup & Power Tools:**
+  - Ballpoint Pen (`B`/`P`), adaptive light/dark Highlighter (`H`), Whole-Stroke Eraser (`E`, protects redactions)
+  - Arrow (`A`), Line (`L`), Rectangle (`R`), Ellipse (`O`), **Numbered Step Counter ①②③ (`N`)**, **Spotlight (`S`)**, **Pixelate/Blur (`M`)**, **Magnifier Bubble**, Solid Black Redact (`K`)
+  - In-place Text (`T`), **Crop & Horizontal/Vertical Cut Out Strip (`C`)**, Click-Select/Move/Resize/Delete (`V`), Eyedropper (`I`, plus hover + `Tab` to copy HEX anywhere on canvas)
+  - **Pin to Screen (`⌘P`):** Floating always-on-top borderless reference window with 50% semi-transparent toggle, scale presets (`50%`/`100%`/`200%`), drag-out PNG, and hover controls
+  - **Pretty Backdrop Framing:** One-click gradient frames with rounded corners and soft drop shadow
+  - **Quick Resize** (click dimensions pill in footer), **Add Capture / Paste Side-by-Side**, **Repeat Last Area**, **Open from Clipboard (`⇧⌘V`)**, **Open File (`⌘O`)**, **Visual Library Gallery (`⇧⌘L`)**, Share sheet, and native macOS window tabs (`⌘T`)
+- **Windows 11 Text Actions:** Live Text interactive selection, Copy All Text (with optional "Remove line breaks"), QR code scanning, and **Quick Redact** (All / Emails / Phones / URLs).
 
 ## Shortcuts
-- **Menu bar icon:** **Left-click** starts snipping immediately · **Right-click** (or `⌃`-click) opens the menu (Mode, Delay, Recents, Window, Settings, Quit)
-- **`⌘⇧2`** (default, customizable in Settings): Start snip / cancel active overlay or delay timer
-- **Inside Overlay:** `1` Rectangle · `2` Freeform · `3` Window · `4` Full Screen · `Space` toggle Rect/Window (or hold while dragging to move marquee) · `⌥`-click in Window mode for isolated window · `Esc` or right-click to cancel
-- **Editor:** `⌘N` New Snip · `⌘T` New Tab · `⌘C` Copy · `⌥⌘C` Copy at 1× · `⌘S` Save As (PNG/JPEG/TIFF) · `⌘Z` / `⇧⌘Z` Undo/Redo · `⌘+`/`⌘-`/`⌘0`/`⌘1` Zoom
+- **Menu bar icon:** **Left-click** starts snipping · **Right-click** (`⌃`-click) opens menu
+- **`⌘⇧2`** (customizable in Settings): Start snip / finish scrolling / cancel active overlay or delay timer
+- **Overlay:** `1` Rect · `2` Freeform · `3` Window · `4` Full Screen · `5` Scrolling · `6` Instant OCR/QR · `Space` toggle Rect/Window (or hold while dragging to move) · Hold `⌥` for zoom loupe · `Esc` or right-click cancels
+- **Editor:** `V` Select · `B`/`P` Pen · `H` Highlighter · `E` Eraser · `A` Arrow · `L` Line · `R` Rect · `O` Oval · `N` Counter · `S` Spotlight · `M` Pixelate · `K` Redact · `T` Text · `C` Crop · `I` Eyedropper · `Tab` copy hovered HEX · `⌘P` Pin · `⌘T` New Tab · `⌘O` Open File · `⇧⌘V` Open Clipboard · `⇧⌘L` Library · `⌘C` Copy · `⌥⌘C` Copy 1× · `⌘S` Save As · `⌘Z`/`⇧⌘Z` Undo/Redo
 
 ## Build, Install & Verify
 ```bash
 # Run pure SnipCore unit tests (Swift Testing)
-swift build && swift test
+swift test
 
-# Build release binary, bundle /Applications/Snipping Tool.app, sign with pinned local cert, and verify
+# Build release binary, bundle /Applications/Snipping Tool.app, sign with pinned local cert, and launch
 ./scripts/build-app.sh --release --launch
 
-# Run automated in-app self-test (synthetic pattern window, 0-delta overlay check, DPI pasteboard, OCR + Quick Redact)
+# Run automated in-app self-test
 ./scripts/run-selftest.sh
 ```

@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import Foundation
 import SnipCore
 
@@ -10,7 +11,14 @@ final class EditorWindowManager {
     private var controllers: [EditorWindowController] = []
 
     var onRequestNewSnip: (() -> Void)?
+    var onStartSpecificMode: ((CaptureMode) -> Void)?
     var onOpenSettings: (() -> Void)?
+    var onOpenFile: (() -> Void)?
+    var onOpenClipboard: (() -> Void)?
+    var onRepeatLastArea: (() -> Void)?
+    var onOpenLibrary: (() -> Void)?
+    var onPinImage: ((CGImage, CGFloat, Date) -> Void)?
+    var onAddCapture: ((EditorWindowController, ImageTransforms.CompositeDirection) -> Void)?
     var onVisibilityChanged: (() -> Void)?
 
     init(settings: SettingsStore, autoSaveStore: AutoSaveStore, clipboardService: ClipboardService) {
@@ -57,7 +65,6 @@ final class EditorWindowManager {
     }
 
     func openDocument(_ document: SnipDocument, autoSavedURL: URL?, copiedChangeCount: Int?) {
-        // Reuse an empty visible tab if one exists; otherwise open a new native tab alongside existing snips.
         if let emptyTab = controllers.first(where: { $0.isVisible && !$0.state.hasDocument }) {
             emptyTab.openDocument(document, autoSavedURL: autoSavedURL, copiedChangeCount: copiedChangeCount)
             return
@@ -95,7 +102,14 @@ final class EditorWindowManager {
             clipboardService: clipboardService
         )
         c.onRequestNewSnip = { [weak self] in self?.onRequestNewSnip?() }
+        c.onStartSpecificMode = { [weak self] mode in self?.onStartSpecificMode?(mode) }
         c.onOpenSettings = { [weak self] in self?.onOpenSettings?() }
+        c.onOpenFile = { [weak self] in self?.onOpenFile?() }
+        c.onOpenClipboard = { [weak self] in self?.onOpenClipboard?() }
+        c.onRepeatLastArea = { [weak self] in self?.onRepeatLastArea?() }
+        c.onOpenLibrary = { [weak self] in self?.onOpenLibrary?() }
+        c.onPinImage = { [weak self] img, scale, date in self?.onPinImage?(img, scale, date) }
+        c.onAddCapture = { [weak self] ctrl, dir in self?.onAddCapture?(ctrl, dir) }
         c.onVisibilityChanged = { [weak self] _ in self?.onVisibilityChanged?() }
         c.onClosed = { [weak self] closed in
             self?.controllers.removeAll { $0 === closed }
