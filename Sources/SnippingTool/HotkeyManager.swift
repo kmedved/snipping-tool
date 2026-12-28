@@ -12,11 +12,40 @@ struct HotkeyCombo: Equatable, Codable, Sendable {
     )
 }
 
+/// Everything that can have its own global shortcut. Only `.snip` has one by default.
+enum HotkeyAction: String, CaseIterable, Codable {
+    case snip
+    case repeatArea
+    case fullScreen
+    case textScan
+    case scrolling
+    case quickCopy
+    case quickSave
+    case collect
+
+    var title: String {
+        switch self {
+        case .snip: return "Start a snip"
+        case .repeatArea: return "Repeat last area"
+        case .fullScreen: return "Capture this display"
+        case .textScan: return "Copy text / QR code"
+        case .scrolling: return "Scrolling capture"
+        case .quickCopy: return "Snip, copy only"
+        case .quickSave: return "Snip, save only"
+        case .collect: return "Collect snips / copy them all"
+        }
+    }
+
+    fileprivate var carbonID: UInt32 {
+        UInt32(Self.allCases.firstIndex(of: self)! + 1)
+    }
+}
+
 final class HotkeyManager {
     private static let signature: OSType = 0x534E4950 // 'SNIP'
-    private var hotKeyRef: EventHotKeyRef?
+    private var hotKeyRefs: [EventHotKeyRef] = []
     private var eventHandlerRef: EventHandlerRef?
-    private var onTrigger: (() -> Void)?
+    private var onTrigger: ((HotkeyAction) -> Void)?
 
     private static var activeInstance: HotkeyManager?
 
@@ -26,8 +55,9 @@ final class HotkeyManager {
         unregister()
     }
 
+    /// Replaces all registered shortcuts and returns the actions whose shortcut macOS refused.
     @discardableResult
-    func register(combo: HotkeyCombo, onTrigger: @escaping () -> Void) -> Bool {
+    func register(_ combos: [HotkeyAction: HotkeyCombo], onTrigger: @escaping (HotkeyAction) -> Void) -> Set<HotkeyAction> {
         unregister()
         self.onTrigger = onTrigger
         HotkeyManager.activeInstance = self
@@ -52,9 +82,12 @@ final class HotkeyManager {
             guard status == noErr, hotKeyID.signature == HotkeyManager.signature else {
                 return OSStatus(eventNotHandledErr)
             }
+            let id = hotKeyID.id
             // Carbon hotkey callbacks run on the main thread's event loop.
             MainActor.assumeIsolated {
-                HotkeyManager.activeInstance?.onTrigger?()
+                if let action = HotkeyAction.allCases.first(where: { $0.carbonID == id }) {
+                    HotkeyManager.activeInstance?.onTrigger?(action)
+                }
             }
             return noErr
         }
@@ -69,31 +102,33 @@ final class HotkeyManager {
         )
         guard installStatus == noErr else {
             fputs("[SnippingTool] Failed to install Carbon event handler: \(installStatus)\n", stderr)
-            return false
+            return Set(combos.keys)
         }
 
-        let hotKeyID = EventHotKeyID(signature: HotkeyManager.signature, id: 1)
-        let regStatus = RegisterEventHotKey(
-            combo.keyCode,
-            combo.carbonModifiers,
-            hotKeyID,
-            GetApplicationEventTarget(),
-            0,
-            &hotKeyRef
-        )
-        if regStatus != noErr {
-            fputs("[SnippingTool] Failed to register Carbon hotkey: \(regStatus)\n", stderr)
-            unregister()
-            return false
+        var refused: Set<HotkeyAction> = []
+        for (action, combo) in combos {
+            var ref: EventHotKeyRef?
+            let status = RegisterEventHotKey(
+                combo.keyCode,
+                combo.carbonModifiers,
+                EventHotKeyID(signature: HotkeyManager.signature, id: action.carbonID),
+                GetApplicationEventTarget(),
+                0,
+                &ref
+            )
+            if status == noErr, let ref {
+                hotKeyRefs.append(ref)
+            } else {
+                fputs("[SnippingTool] Failed to register \(action.rawValue) hotkey: \(status)\n", stderr)
+                refused.insert(action)
+            }
         }
-        return true
+        return refused
     }
 
     func unregister() {
-        if let ref = hotKeyRef {
-            UnregisterEventHotKey(ref)
-            hotKeyRef = nil
-        }
+        for ref in hotKeyRefs { UnregisterEventHotKey(ref) }
+        hotKeyRefs.removeAll()
         if let handler = eventHandlerRef {
             RemoveEventHandler(handler)
             eventHandlerRef = nil

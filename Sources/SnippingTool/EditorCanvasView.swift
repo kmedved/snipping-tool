@@ -17,10 +17,12 @@ enum EditorTool: String, CaseIterable {
     case ellipse
     case counter
     case pixelate
+    case blur
     case spotlight
     case magnifier
     case text
     case redact
+    case redactOutside
     case crop
     case cutOutHorizontal
     case cutOutVertical
@@ -29,7 +31,7 @@ enum EditorTool: String, CaseIterable {
 
     var isShapeOrCallout: Bool {
         switch self {
-        case .arrow, .line, .rectangle, .ellipse, .counter, .pixelate, .spotlight, .magnifier, .redact:
+        case .arrow, .line, .rectangle, .ellipse, .counter, .pixelate, .blur, .spotlight, .magnifier, .redact, .redactOutside:
             return true
         default:
             return false
@@ -61,6 +63,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
     private let compositeLayer = CALayer()
     private let liveLayer = CAShapeLayer()
     private let liveFillLayer = CAShapeLayer()
+    private let liveImageLayer = CALayer()
     private let selectionLayer = CAShapeLayer()
     private let handleLayer = CAShapeLayer()
     private let cropScrimLayer = CAShapeLayer()
@@ -116,12 +119,23 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
     var strokeWidthPt: CGFloat = 3.5
     var highlighterWidthPt: CGFloat = 18.0
     var textFontSizePt: CGFloat = 18.0
-    var shapeFilled: Bool = false
-    var textHasBackdrop: Bool = true
+    var shapeFill: SRGBColor?
+    var textBackground: TextBackground = .auto
 
-    private enum CropHandle {
-        case topLeft, top, topRight, right, bottomRight, bottom, bottomLeft, left
+    /// Width divided by height that the crop is held to, or `nil` for a free crop.
+    var cropAspectRatio: CGFloat? {
+        didSet {
+            guard activeTool == .crop, let rect = pendingCropRectPx else { return }
+            pendingCropRectPx = CropGeometry.fitted(rect, aspect: cropAspectRatio)
+            updateCropOverlay()
+        }
     }
+
+    /// Area shown while cropping: the picture plus a margin, so the crop can be widened past its edges.
+    private var cropStagePx: CGRect = .zero
+
+    /// Slider drags and color-panel updates with the same key fold into one undo step.
+    private var coalescing: (key: String, revision: UInt64)?
 
     private enum ActiveDrag {
         case none
@@ -135,7 +149,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
         case moveAnnotation(id: UUID, original: Annotation, startPx: CGPoint, beforeSnapshot: DocumentSnapshot, moved: Bool)
         case resizeHandle(id: UUID, handle: ResizeHandle, original: Annotation, beforeSnapshot: DocumentSnapshot, resized: Bool)
         case cropMove(startPx: CGPoint, initialRect: CGRect)
-        case cropResize(handle: CropHandle, initialRect: CGRect)
+        case cropResize(handle: RectHandle, initialRect: CGRect)
         case cropNew(startPx: CGPoint)
     }
 
@@ -145,6 +159,8 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
     var onDocumentChanged: ((_ isUserEdit: Bool) -> Void)?
     var onSelectionChanged: ((UUID?) -> Void)?
     var onCropStateChanged: ((Bool) -> Void)?
+    /// The visible canvas changed size (crop, image dragged over the edge), so a fitted zoom should refit.
+    var onCanvasResized: (() -> Void)?
     var onEyedropperSampled: ((SRGBColor, String) -> Void)?
     var onShortcutToolSelected: ((EditorTool) -> Void)?
     var onEscapeEmptyPressed: (() -> Void)?
@@ -173,6 +189,10 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
         liveLayer.lineCap = .round
         liveLayer.lineJoin = .round
         root.addSublayer(liveLayer)
+
+        liveImageLayer.contentsGravity = .resize
+        liveImageLayer.isHidden = true
+        root.insertSublayer(liveImageLayer, below: liveLayer)
 
         liveFillLayer.fillColor = NSColor.clear.cgColor
         liveFillLayer.strokeColor = nil
@@ -229,13 +249,13 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
     // MARK: - Coordinate Conversion (View Points <-> SnipPixel Base Coordinates)
 
     private var currentCropOriginPx: CGPoint {
-        if activeTool == .crop { return .zero }
-        return document?.cropRect?.rect.origin ?? .zero
+        if activeTool == .crop { return cropStagePx.origin }
+        return document?.contentRect.origin ?? .zero
     }
 
     private var backdropPadPx: CGFloat {
-        guard let doc = document, activeTool != .crop, doc.backdrop != .none else { return 0 }
-        return DocumentRenderer.backdropPaddingPx(forContentSize: doc.contentPixelSize, scaleFactor: doc.scaleFactor)
+        guard let doc = document, activeTool != .crop, doc.backdrop.isVisible else { return 0 }
+        return DocumentRenderer.backdropPaddingPx(forContentSize: doc.contentPixelSize, scaleFactor: doc.scaleFactor, style: doc.backdrop)
     }
 
     private var scaleFactor: CGFloat {
@@ -317,7 +337,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
 
         var renderDoc = doc
         if activeTool == .crop {
-            renderDoc.cropRect = nil
+            renderDoc.cropRect = SnipPixelRect(cropStagePx)
             renderDoc.backdrop = .none
         }
 
@@ -332,6 +352,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             width: CGFloat(rendered.width) / scale,
             height: CGFloat(rendered.height) / scale
         )
+        let resized = frame.size != logicalSize
         frame = NSRect(origin: .zero, size: logicalSize)
 
         CATransaction.begin()
@@ -352,6 +373,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
         updateSelectionChrome()
         updateCropOverlay()
         onDocumentChanged?(isUserEdit)
+        if resized { onCanvasResized?() }
     }
 
     // MARK: - Undo / Redo & Whole-Image Mutations
@@ -363,11 +385,15 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
         }
     }
 
-    private func commitSnapshotChange(from before: DocumentSnapshot, actionName: String) {
+    private func commitSnapshotChange(from before: DocumentSnapshot, actionName: String, coalescingKey: String? = nil) {
         guard let after = document?.snapshot, before != after else { return }
+        let continues = coalescingKey != nil && coalescing?.key == coalescingKey && coalescing?.revision == documentRevision
         documentRevision &+= 1
-        configureUndoLimitsIfNeeded()
-        registerSnapshotUndo(to: before, actionName: actionName)
+        coalescing = coalescingKey.map { ($0, documentRevision) }
+        if !continues {
+            configureUndoLimitsIfNeeded()
+            registerSnapshotUndo(to: before, actionName: actionName)
+        }
         clearLiveTextAnalysis()
         rerenderComposite(isUserEdit: true)
     }
@@ -431,11 +457,90 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
         um.setActionName(actionName)
     }
 
-    func setBackdrop(_ preset: BackdropPreset) {
-        guard let doc = document, doc.backdrop != preset else { return }
+    func setBackdrop(_ style: BackdropStyle) {
+        guard let doc = document, doc.backdrop != style else { return }
         let before = doc.snapshot
-        document?.backdrop = preset
-        commitSnapshotChange(from: before, actionName: "Backdrop")
+        document?.backdrop = style
+        commitSnapshotChange(from: before, actionName: "Backdrop", coalescingKey: "backdrop")
+    }
+
+    // MARK: - Selection Editing & Image Layers
+
+    var selectedAnnotation: Annotation? {
+        selectedAnnotationID.flatMap { id in document?.annotations.first { $0.id == id } }
+    }
+
+    /// Restyles the selected annotation. Calls sharing `key` in a row become one undo step.
+    func updateSelection(key: String, _ change: (Annotation) -> Annotation) {
+        guard let doc = document, let index = doc.annotations.firstIndex(where: { $0.id == selectedAnnotationID }) else { return }
+        let before = doc.snapshot
+        document?.annotations[index] = change(doc.annotations[index])
+        commitSnapshotChange(from: before, actionName: "Change Style", coalescingKey: "\(key)-\(doc.annotations[index].id)")
+        onSelectionChanged?(selectedAnnotationID)
+    }
+
+    func duplicateSelection() {
+        guard let doc = document, let original = selectedAnnotation else { return }
+        let before = doc.snapshot
+        let offset = 14 * scaleFactor
+        var copy = original.withID(UUID()).translated(by: CGPoint(x: offset, y: offset))
+        if case .counter(let id, let center, _, let color, let radius) = copy {
+            copy = .counter(id: id, center: center, number: doc.nextCounterNumber, color: color, radiusPx: radius)
+        }
+        document?.annotations.append(copy)
+        select(copy.id)
+        commitSnapshotChange(from: before, actionName: "Duplicate")
+    }
+
+    /// Swaps the selection with its neighbour among annotations drawn in the same layer.
+    func reorderSelection(forward: Bool) {
+        guard let doc = document, let selected = selectedAnnotation else { return }
+        let peers = doc.annotations.indices.filter { doc.annotations[$0].renderLayerOrder == selected.renderLayerOrder }
+        guard let position = peers.firstIndex(where: { doc.annotations[$0].id == selected.id }) else { return }
+        let target = position + (forward ? 1 : -1)
+        guard peers.indices.contains(target) else { return }
+        let before = doc.snapshot
+        document?.annotations.swapAt(peers[position], peers[target])
+        commitSnapshotChange(from: before, actionName: forward ? "Bring Forward" : "Send Backward")
+    }
+
+    private func select(_ id: UUID?) {
+        selectedAnnotationID = id
+        onSelectionChanged?(id)
+        updateSelectionChrome()
+    }
+
+    /// Adds a picture as a movable layer at its natural size (shrunk only if larger than the canvas).
+    func addImageLayer(_ image: CGImage, imageScale: CGFloat, centeredAt viewPoint: CGPoint? = nil) {
+        commitActiveTextIfNeeded()
+        onShortcutToolSelected?(.select)
+        guard let doc = document else { return }
+        let content = doc.contentRect
+        let ratio = doc.scaleFactor / max(1, imageScale)
+        let natural = CGSize(width: CGFloat(image.width) * ratio, height: CGFloat(image.height) * ratio)
+        let fit = min(1, content.width / natural.width, content.height / natural.height)
+        let size = CGSize(width: (natural.width * fit).rounded(), height: (natural.height * fit).rounded())
+        let visible = visibleRect
+        let center = viewPointToSnipPixel(viewPoint ?? CGPoint(x: visible.midX, y: visible.midY))
+        let rect = CGRect(
+            x: max(content.minX, min(content.maxX - size.width, center.x - size.width * 0.5)).rounded(),
+            y: max(content.minY, min(content.maxY - size.height, center.y - size.height * 0.5)).rounded(),
+            width: size.width,
+            height: size.height
+        )
+        let before = doc.snapshot
+        let layer = Annotation.image(id: UUID(), rect: rect, image: LayerImage(cgImage: image))
+        document?.annotations.append(layer)
+        select(layer.id)
+        commitSnapshotChange(from: before, actionName: "Add Image")
+    }
+
+    /// Widens the canvas when an image layer was dropped or stretched past its edge.
+    private func growCanvasToFitImage(_ id: UUID) {
+        guard let doc = document, case .image(_, let rect, _)? = doc.annotations.first(where: { $0.id == id }) else { return }
+        let grown = doc.contentRect.union(rect.standardized).integral
+        guard grown != doc.contentRect, ImageEncoder.isSafeBitmapSize(width: Int(grown.width), height: Int(grown.height)) else { return }
+        document?.cropRect = SnipPixelRect(grown)
     }
 
     func appendExternalAnnotations(_ newAnnotations: [Annotation], actionName: String) {
@@ -469,8 +574,11 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
 
     func beginCropSession() {
         guard let doc = document else { return }
-        let full = CGRect(x: 0, y: 0, width: doc.baseImage.width, height: doc.baseImage.height)
-        pendingCropRectPx = doc.cropRect?.rect ?? full
+        let picture = doc.baseRect.union(doc.contentRect).integral
+        let margin = (max(picture.width, picture.height) * 0.12).rounded()
+        let roomy = picture.insetBy(dx: -margin, dy: -margin)
+        cropStagePx = ImageEncoder.isSafeBitmapSize(width: Int(roomy.width), height: Int(roomy.height)) ? roomy : picture
+        pendingCropRectPx = CropGeometry.fitted(doc.contentRect, aspect: cropAspectRatio)
         rerenderComposite(isUserEdit: false)
         onCropStateChanged?(true)
     }
@@ -480,14 +588,16 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             cancelCropSession()
             return
         }
-        let full = CGRect(x: 0, y: 0, width: doc.baseImage.width, height: doc.baseImage.height)
-        let clamped = cropPx.standardized.integral.intersection(full)
+        let rounded = CGRect(
+            x: cropPx.minX.rounded(), y: cropPx.minY.rounded(), width: cropPx.width.rounded(), height: cropPx.height.rounded()
+        )
+        let clamped = rounded.intersection(cropStagePx)
         guard !clamped.isNull, clamped.width >= 4, clamped.height >= 4 else {
             cancelCropSession()
             return
         }
         let before = doc.snapshot
-        document?.cropRect = (clamped == full) ? nil : SnipPixelRect(clamped)
+        document?.cropRect = (clamped == doc.baseRect) ? nil : SnipPixelRect(clamped)
         // Leaving `.crop` unconditionally clears crop layers, updates state, and re-renders the real cropped+backdrop image.
         activeTool = .select
         onShortcutToolSelected?(.select)
@@ -694,6 +804,8 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             case "o": mapped = .ellipse
             case "n": mapped = .counter
             case "m": mapped = .pixelate
+            case "u": mapped = .blur
+            case "x": mapped = .redactOutside
             case "s": mapped = .spotlight
             case "z": mapped = .magnifier
             case "k": mapped = .redact
@@ -764,7 +876,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
         }
 
         if activeTool == .crop, let cropPx = pendingCropRectPx {
-            if let handle = hitTestCropHandle(atPx: pxPt, cropRect: cropPx) {
+            if let handle = RectHandle.hit(at: pxPt, in: cropPx, radius: 13 * scaleFactor / max(0.25, enclosingScrollView?.magnification ?? 1)) {
                 activeDrag = .cropResize(handle: handle, initialRect: cropPx)
             } else if cropPx.contains(pxPt) {
                 activeDrag = .cropMove(startPx: pxPt, initialRect: cropPx)
@@ -866,7 +978,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             onSelectionChanged?(id)
             commitSnapshotChange(from: before, actionName: "Add Step Counter")
 
-        case .pixelate, .spotlight, .redact:
+        case .pixelate, .blur, .spotlight, .redact, .redactOutside:
             selectedAnnotationID = nil; onSelectionChanged?(nil); updateSelectionChrome()
             activeDrag = .rectTool(tool: activeTool, start: pxPt, current: pxPt)
 
@@ -982,41 +1094,21 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             activeDrag = .resizeHandle(id: id, handle: handle, original: original, beforeSnapshot: before, resized: true)
 
         case .cropMove(let startPx, let initialRect):
-            guard let doc = document else { return }
-            let full = CGRect(x: 0, y: 0, width: doc.baseImage.width, height: doc.baseImage.height)
             var moved = initialRect.offsetBy(dx: pxPt.x - startPx.x, dy: pxPt.y - startPx.y)
-            moved.origin.x = max(0, min(full.width - moved.width, moved.origin.x))
-            moved.origin.y = max(0, min(full.height - moved.height, moved.origin.y))
+            moved.origin.x = max(cropStagePx.minX, min(cropStagePx.maxX - moved.width, moved.minX))
+            moved.origin.y = max(cropStagePx.minY, min(cropStagePx.maxY - moved.height, moved.minY))
             pendingCropRectPx = moved
             updateCropOverlay()
 
         case .cropResize(let handle, let initialRect):
-            guard let doc = document else { return }
-            let full = CGRect(x: 0, y: 0, width: doc.baseImage.width, height: doc.baseImage.height)
-            let clampedPt = CGPoint(x: max(0, min(full.width, pxPt.x)), y: max(0, min(full.height, pxPt.y)))
-            var minX = initialRect.minX, maxX = initialRect.maxX
-            var minY = initialRect.minY, maxY = initialRect.maxY
-            switch handle {
-            case .topLeft: minX = clampedPt.x; minY = clampedPt.y
-            case .top: minY = clampedPt.y
-            case .topRight: maxX = clampedPt.x; minY = clampedPt.y
-            case .right: maxX = clampedPt.x
-            case .bottomRight: maxX = clampedPt.x; maxY = clampedPt.y
-            case .bottom: maxY = clampedPt.y
-            case .bottomLeft: minX = clampedPt.x; maxY = clampedPt.y
-            case .left: minX = clampedPt.x
-            }
-            let r = CGRect(x: min(minX, maxX), y: min(minY, maxY), width: abs(maxX - minX), height: abs(maxY - minY))
+            let r = CropGeometry.resized(initialRect, handle: handle, to: pxPt, aspect: cropAspectRatio, within: cropStagePx)
             if r.width >= 8, r.height >= 8 {
                 pendingCropRectPx = r
                 updateCropOverlay()
             }
 
         case .cropNew(let startPx):
-            guard let doc = document else { return }
-            let full = CGRect(x: 0, y: 0, width: doc.baseImage.width, height: doc.baseImage.height)
-            let clamped = CGPoint(x: max(0, min(full.width, pxPt.x)), y: max(0, min(full.height, pxPt.y)))
-            let r = CGRect(x: min(startPx.x, clamped.x), y: min(startPx.y, clamped.y), width: abs(clamped.x - startPx.x), height: abs(clamped.y - startPx.y)).intersection(full)
+            let r = CropGeometry.drawn(from: startPx, to: pxPt, aspect: cropAspectRatio, within: cropStagePx)
             if r.width >= 4, r.height >= 4 {
                 pendingCropRectPx = r
                 updateCropOverlay()
@@ -1080,7 +1172,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
                 end: current,
                 color: strokeColor,
                 lineWidthPx: strokeWidthPt * scale,
-                filled: shapeFilled
+                fill: kind == .rectangle || kind == .ellipse ? shapeFill : nil
             )
             document?.annotations.append(ann)
             selectedAnnotationID = id
@@ -1106,6 +1198,15 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
                 document?.annotations.append(ann)
                 selectedAnnotationID = id; onSelectionChanged?(id)
                 commitSnapshotChange(from: before, actionName: "Pixelate")
+            case .blur:
+                let radius = max(10 * scale, min(min(rect.width, rect.height) * 0.14, 32 * scale), strokeWidthPt * 2.4 * scale)
+                document?.annotations.append(.blur(id: id, rect: rect, radiusPx: radius))
+                selectedAnnotationID = id; onSelectionChanged?(id)
+                commitSnapshotChange(from: before, actionName: "Blur")
+            case .redactOutside:
+                document?.annotations.append(.redactOutside(id: id, rect: rect, color: .black))
+                selectedAnnotationID = id; onSelectionChanged?(id)
+                commitSnapshotChange(from: before, actionName: "Redact Outside")
             case .spotlight:
                 let ann = Annotation.spotlight(id: id, rect: rect)
                 document?.annotations.append(ann)
@@ -1129,7 +1230,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
 
         case .cutOut(let isHorizontal, let startPx, let currentPx):
             guard let flattenedContent = DocumentRenderer.renderContent(doc) else { return }
-            let cropOrigin = doc.cropRect?.rect.origin ?? .zero
+            let cropOrigin = doc.contentRect.origin
             let cutResult: CGImage?
             if isHorizontal {
                 let y0 = Int((min(startPx.y, currentPx.y) - cropOrigin.y).rounded())
@@ -1152,15 +1253,17 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
                 commitSnapshotChange(from: before, actionName: "Erase")
             }
 
-        case .moveAnnotation(_, _, _, let before, let moved):
+        case .moveAnnotation(let id, _, _, let before, let moved):
             if moved {
+                growCanvasToFitImage(id)
                 commitSnapshotChange(from: before, actionName: "Move Annotation")
             } else {
                 rerenderComposite(isUserEdit: false)
             }
 
-        case .resizeHandle(_, _, _, let before, let resized):
+        case .resizeHandle(let id, _, _, let before, let resized):
             if resized {
+                growCanvasToFitImage(id)
                 commitSnapshotChange(from: before, actionName: "Resize Annotation")
             } else {
                 rerenderComposite(isUserEdit: false)
@@ -1268,12 +1371,11 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             beforeDoc.annotations.append(editOriginal)
             let before = beforeDoc.snapshot
             if !text.isEmpty {
-                let color: SRGBColor
-                let hasBg: Bool
+                var color = strokeColor
+                var background = textBackground
                 if case .text(_, _, _, let c, _, let bg) = editOriginal {
-                    color = c; hasBg = bg
-                } else {
-                    color = strokeColor; hasBg = textHasBackdrop
+                    color = c
+                    background = bg
                 }
                 let updated = Annotation.text(
                     id: editID,
@@ -1281,7 +1383,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
                     text: text,
                     color: color,
                     fontSizePx: fontPt * scale,
-                    hasBackdrop: hasBg
+                    background: background
                 )
                 document?.annotations.append(updated)
                 selectedAnnotationID = editID
@@ -1303,7 +1405,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             text: text,
             color: strokeColor,
             fontSizePx: fontPt * scale,
-            hasBackdrop: textHasBackdrop
+            background: textBackground
         )
         document?.annotations.append(ann)
         selectedAnnotationID = id
@@ -1356,7 +1458,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
         guard dragBaseComposite == nil, var tempDoc = document else { return }
         tempDoc.annotations.removeAll { $0.id == id }
         if activeTool == .crop {
-            tempDoc.cropRect = nil
+            tempDoc.cropRect = SnipPixelRect(cropStagePx)
             tempDoc.backdrop = .none
         }
         if let base = DocumentRenderer.render(tempDoc) {
@@ -1396,8 +1498,17 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             }
             liveLayer.path = StrokeGeometry.smoothedMidpointPath(for: pts.map { snipPixelToViewPoint($0) })
 
-        case .shape(_, let kind, let startPx, let endPx, let color, let w, let filled):
-            drawLiveShape(kind: kind, startPx: startPx, endPx: endPx, color: color, widthPt: w / scale, filled: filled)
+        case .shape(_, let kind, let startPx, let endPx, let color, let w, let fill):
+            drawLiveShape(kind: kind, startPx: startPx, endPx: endPx, color: color, widthPt: w / scale, fill: fill)
+
+        case .image(_, let rect, let image):
+            liveLayer.path = nil
+            liveImageLayer.contents = image.cgImage
+            liveImageLayer.frame = snipPixelRectToViewRect(rect.standardized)
+            liveImageLayer.isHidden = false
+
+        case .redactOutside(_, let rect, _):
+            drawLiveRedactOutside(snipPixelRectToViewRect(rect.standardized))
 
         case .redact(_, let rect, let color):
             let vr = snipPixelRectToViewRect(rect.standardized)
@@ -1406,7 +1517,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             liveLayer.lineWidth = 1.0
             liveLayer.path = CGPath(rect: vr, transform: nil)
 
-        case .pixelate(_, let rect, _):
+        case .pixelate(_, let rect, _), .blur(_, let rect, _):
             let vr = snipPixelRectToViewRect(rect.standardized)
             liveLayer.fillColor = NSColor.controlAccentColor.withAlphaComponent(0.24).cgColor
             liveLayer.strokeColor = NSColor.controlAccentColor.cgColor
@@ -1439,14 +1550,14 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             liveLayer.path = CGPath(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2), transform: nil)
 
         case .text:
-            let vr = snipPixelRectToViewRect(ann.boundingBox)
+            let vr = snipPixelRectToViewRect(ann.bounds(scaleFactor: scaleFactor))
             liveLayer.fillColor = NSColor.controlAccentColor.withAlphaComponent(0.15).cgColor
             liveLayer.strokeColor = NSColor.controlAccentColor.cgColor
             liveLayer.lineWidth = 1.5
             liveLayer.path = CGPath(roundedRect: vr, cornerWidth: 4, cornerHeight: 4, transform: nil)
         }
 
-        let viewBox = snipPixelRectToViewRect(ann.boundingBox)
+        let viewBox = snipPixelRectToViewRect(ann.bounds(scaleFactor: scaleFactor))
         selectionLayer.path = CGPath(rect: viewBox, transform: nil)
         let hPath = CGMutablePath()
         for (_, ptPx) in ann.handles {
@@ -1457,13 +1568,28 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
         CATransaction.commit()
     }
 
+    private func drawLiveRedactOutside(_ keep: CGRect) {
+        let path = CGMutablePath()
+        path.addRect(bounds)
+        path.addRect(keep)
+        liveFillLayer.fillRule = .evenOdd
+        liveFillLayer.fillColor = NSColor.black.withAlphaComponent(0.72).cgColor
+        liveFillLayer.path = path
+        liveLayer.compositingFilter = nil
+        liveLayer.fillColor = NSColor.clear.cgColor
+        liveLayer.strokeColor = NSColor.white.cgColor
+        liveLayer.lineWidth = 1.5
+        liveLayer.lineDashPattern = [5, 3]
+        liveLayer.path = CGPath(rect: keep, transform: nil)
+    }
+
     private func drawLiveShape(
         kind: ShapeKind,
         startPx: CGPoint,
         endPx: CGPoint,
         color: SRGBColor,
         widthPt: CGFloat,
-        filled: Bool
+        fill: SRGBColor?
     ) {
         let s = snipPixelToViewPoint(startPx)
         let e = snipPixelToViewPoint(endPx)
@@ -1472,7 +1598,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
         liveLayer.lineDashPattern = nil
         liveLayer.lineWidth = widthPt
         liveLayer.strokeColor = color.cgColor
-        liveLayer.fillColor = (filled && (kind == .rectangle || kind == .ellipse)) ? color.cgColor : NSColor.clear.cgColor
+        liveLayer.fillColor = (kind == .rectangle || kind == .ellipse) ? (fill?.cgColor ?? NSColor.clear.cgColor) : NSColor.clear.cgColor
         liveFillLayer.path = nil
 
         let path = CGMutablePath()
@@ -1480,27 +1606,14 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
         case .line:
             path.move(to: s); path.addLine(to: e)
         case .arrow:
-            let dx = e.x - s.x
-            let dy = e.y - s.y
-            let lenPt = hypot(dx, dy)
-            if lenPt > 0.5 {
-                let angle = atan2(dy, dx)
-                let headLenPt = StrokeGeometry.arrowHeadLength(
-                    lineWidthPx: widthPt * scale,
-                    lengthPx: lenPt * scale,
-                    scaleFactor: scale
-                ) / scale
-                let headAngle: CGFloat = .pi / 6.5
-                let shaftEnd = CGPoint(
-                    x: e.x - cos(angle) * (headLenPt * 0.65),
-                    y: e.y - sin(angle) * (headLenPt * 0.65)
-                )
-                path.move(to: s); path.addLine(to: shaftEnd)
+            if let head = StrokeGeometry.arrowHead(start: startPx, end: endPx, lineWidthPx: widthPt * scale, scaleFactor: scale) {
+                path.move(to: s)
+                path.addLine(to: snipPixelToViewPoint(head.shaftEnd))
 
                 let headPath = CGMutablePath()
                 headPath.move(to: e)
-                headPath.addLine(to: CGPoint(x: e.x - headLenPt * cos(angle - headAngle), y: e.y - headLenPt * sin(angle - headAngle)))
-                headPath.addLine(to: CGPoint(x: e.x - headLenPt * cos(angle + headAngle), y: e.y - headLenPt * sin(angle + headAngle)))
+                headPath.addLine(to: snipPixelToViewPoint(head.left))
+                headPath.addLine(to: snipPixelToViewPoint(head.right))
                 headPath.closeSubpath()
                 liveFillLayer.fillColor = color.cgColor
                 liveFillLayer.path = headPath
@@ -1544,7 +1657,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             liveLayer.path = StrokeGeometry.smoothedMidpointPath(for: viewPts)
 
         case .shape(let kind, _, let startPx, let endPx):
-            drawLiveShape(kind: kind, startPx: startPx, endPx: endPx, color: strokeColor, widthPt: strokeWidthPt, filled: shapeFilled)
+            drawLiveShape(kind: kind, startPx: startPx, endPx: endPx, color: strokeColor, widthPt: strokeWidthPt, fill: shapeFill)
 
         case .rectTool(let tool, let startPx, let endPx):
             let s = snipPixelToViewPoint(startPx)
@@ -1552,12 +1665,16 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             let r = CGRect(x: min(s.x, e.x), y: min(s.y, e.y), width: abs(e.x - s.x), height: abs(e.y - s.y))
             liveLayer.compositingFilter = nil
             liveLayer.lineWidth = 1.5
+            if tool == .redactOutside {
+                drawLiveRedactOutside(r)
+                break
+            }
             switch tool {
             case .redact:
                 liveLayer.fillColor = NSColor.black.cgColor
                 liveLayer.strokeColor = NSColor.white.withAlphaComponent(0.6).cgColor
                 liveLayer.lineDashPattern = nil
-            case .pixelate:
+            case .pixelate, .blur:
                 liveLayer.fillColor = NSColor.controlAccentColor.withAlphaComponent(0.22).cgColor
                 liveLayer.strokeColor = NSColor.controlAccentColor.cgColor
                 liveLayer.lineDashPattern = [4, 3]
@@ -1609,6 +1726,9 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
         CATransaction.setDisableActions(true)
         liveLayer.path = nil
         liveFillLayer.path = nil
+        liveFillLayer.fillRule = .nonZero
+        liveImageLayer.isHidden = true
+        liveImageLayer.contents = nil
         liveLayer.compositingFilter = nil
         liveLayer.lineDashPattern = nil
         CATransaction.commit()
@@ -1627,7 +1747,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             return
         }
 
-        let viewBox = snipPixelRectToViewRect(ann.boundingBox)
+        let viewBox = snipPixelRectToViewRect(ann.bounds(scaleFactor: scaleFactor))
         selectionLayer.path = CGPath(rect: viewBox, transform: nil)
 
         let hPath = CGMutablePath()
@@ -1648,7 +1768,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
         var remaining: [Annotation] = []
         remaining.reserveCapacity(doc.annotations.count)
         for ann in doc.annotations {
-            if !ann.isProtectedFromEraser && ann.intersectsSegment(from: a, to: b, radiusPx: radius) {
+            if !ann.isProtectedFromEraser && ann.intersectsSegment(from: a, to: b, radiusPx: radius, scaleFactor: scaleFactor) {
                 removed = true
             } else {
                 remaining.append(ann)
@@ -1673,7 +1793,7 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
             return lhs.offset > rhs.offset
         }
         for (_, ann) in ordered {
-            if ann.hitTest(point: pt, tolerancePx: tol) {
+            if ann.hitTest(point: pt, tolerancePx: tol, scaleFactor: scaleFactor) {
                 return ann
             }
         }
@@ -1684,34 +1804,6 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
         let hitRadius = 10.0 * scaleFactor
         for (handle, hPt) in annotation.handles {
             if hypot(pt.x - hPt.x, pt.y - hPt.y) <= hitRadius {
-                return handle
-            }
-        }
-        return nil
-    }
-
-    private func hitTestCropHandle(atPx pt: CGPoint, cropRect: CGRect) -> CropHandle? {
-        let r = 12.0 * scaleFactor
-        let corners: [(CropHandle, CGPoint)] = [
-            (.topLeft, CGPoint(x: cropRect.minX, y: cropRect.minY)),
-            (.topRight, CGPoint(x: cropRect.maxX, y: cropRect.minY)),
-            (.bottomLeft, CGPoint(x: cropRect.minX, y: cropRect.maxY)),
-            (.bottomRight, CGPoint(x: cropRect.maxX, y: cropRect.maxY)),
-        ]
-        for (handle, cp) in corners {
-            if hypot(pt.x - cp.x, pt.y - cp.y) <= r {
-                return handle
-            }
-        }
-        // Mid-edge handles
-        let edges: [(CropHandle, CGPoint)] = [
-            (.top, CGPoint(x: cropRect.midX, y: cropRect.minY)),
-            (.bottom, CGPoint(x: cropRect.midX, y: cropRect.maxY)),
-            (.left, CGPoint(x: cropRect.minX, y: cropRect.midY)),
-            (.right, CGPoint(x: cropRect.maxX, y: cropRect.midY)),
-        ]
-        for (handle, ep) in edges {
-            if hypot(pt.x - ep.x, pt.y - ep.y) <= r * 1.25 {
                 return handle
             }
         }
@@ -1801,6 +1893,8 @@ final class EditorCanvasDocumentView: NSView, NSTextViewDelegate {
 final class EditorCanvasScrollView: NSScrollView {
     let canvasView = EditorCanvasDocumentView(frame: .zero)
     var onZoomChanged: ((CGFloat) -> Void)?
+    /// True until the user picks their own zoom, so the picture refits whenever its size changes.
+    private(set) var isFitted = true
     private var magObserver: NSObjectProtocol?
 
     override init(frame frameRect: NSRect) {
@@ -1830,6 +1924,7 @@ final class EditorCanvasScrollView: NSScrollView {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                self.isFitted = false
                 self.canvasView.updateMagnificationFiltering(magnification: self.magnification)
                 self.onZoomChanged?(self.magnification)
             }
@@ -1856,6 +1951,7 @@ final class EditorCanvasScrollView: NSScrollView {
                 let target = max(minMagnification, min(maxMagnification, magnification * scaleStep))
                 let docPt = canvasView.convert(event.locationInWindow, from: nil)
                 setMagnification(target, centeredAt: docPt)
+                isFitted = false
                 canvasView.updateMagnificationFiltering(magnification: magnification)
                 onZoomChanged?(magnification)
             }
@@ -1872,10 +1968,12 @@ final class EditorCanvasScrollView: NSScrollView {
         let availH = max(1, bounds.height - pad * 2)
         let fit = min(1.0, min(availW / docSize.width, availH / docSize.height))
         setZoom(fit)
+        isFitted = true
     }
 
     func setZoom(_ factor: CGFloat) {
         let clamped = max(minMagnification, min(maxMagnification, factor))
+        isFitted = false
         magnification = clamped
         canvasView.updateMagnificationFiltering(magnification: clamped)
         onZoomChanged?(clamped)

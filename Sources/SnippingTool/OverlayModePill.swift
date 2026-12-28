@@ -27,6 +27,64 @@ private struct VisualEffectBlurBackground: NSViewRepresentable {
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
 }
 
+/// Actions for a selection that is being adjusted before capture.
+struct OverlayAdjustBarView: View {
+    let onAction: (SnipAction) -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        HStack(spacing: 2) {
+            button("Capture", symbol: "checkmark", help: "Capture (Return) · arrows move, ⌥ arrows resize, ⇧ by 10", prominent: true) { onAction(.standard) }
+            Divider().frame(height: 18).overlay(Color.white.opacity(0.18)).padding(.horizontal, 3)
+            button("Copy", symbol: "doc.on.doc", help: "Copy only (⌘C)") { onAction(.copy) }
+            button("Save", symbol: "square.and.arrow.down", help: "Save only (⌘S)") { onAction(.save) }
+            button("Edit", symbol: "pencil", help: "Open in Editor (⌘E)") { onAction(.edit) }
+            button("Pin", symbol: "pin", help: "Pin to Screen (⌘P)") { onAction(.pin) }
+            button("Text", symbol: "text.viewfinder", help: "Copy Text or QR Code (⌘T)") { onAction(.text) }
+            Divider().frame(height: 18).overlay(Color.white.opacity(0.18)).padding(.horizontal, 3)
+            button(nil, symbol: "xmark", help: "Cancel (Esc)", action: onCancel)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 5)
+        .background(
+            ZStack {
+                VisualEffectBlurBackground()
+                Color(nsColor: NSColor(calibratedWhite: 0.12, alpha: 0.48))
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+        )
+    }
+
+    private func button(
+        _ title: String?,
+        symbol: String,
+        help: String,
+        prominent: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: symbol).font(.system(size: 12, weight: .medium))
+                if let title { Text(title).font(.system(size: 12, weight: .medium)) }
+            }
+            .foregroundStyle(.white.opacity(0.94))
+            .padding(.horizontal, 8)
+            .frame(height: 30)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(prominent ? Color.accentColor : Color.white.opacity(0.001))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+}
+
 /// Faithful Windows 11 floating top capture bar: calm frosted capsule with mode icons & close.
 struct OverlayModePillView: View {
     let state: OverlayModePillState
@@ -41,7 +99,7 @@ struct OverlayModePillView: View {
     }
 
     private let primaryItems: [ModeItem] = [
-        ModeItem(mode: .rectangle, symbol: "rectangle.dashed", tooltip: "Rectangle Snip (1) · Hold ⌥ for zoom loupe"),
+        ModeItem(mode: .rectangle, symbol: "rectangle.dashed", tooltip: "Rectangle Snip (1) · Release with ⌃ held to adjust first"),
         ModeItem(mode: .freeform, symbol: "lasso", tooltip: "Freeform Snip (2)"),
         ModeItem(mode: .window, symbol: "macwindow", tooltip: "Window Snip (3) · ⌥-click for isolated window"),
         ModeItem(mode: .fullScreen, symbol: "rectangle.inset.filled", tooltip: "Full Screen Snip (4)"),
@@ -54,7 +112,7 @@ struct OverlayModePillView: View {
 
     private var modeHintText: String {
         switch state.mode {
-        case .rectangle: return "Rectangle · Space: window · ⌥: zoom loupe · Esc"
+        case .rectangle: return "Drag an area or click a window · hold ⌃ to adjust · R last area · M magnifier · G guides · C color"
         case .freeform: return "Freeform lasso · Drag around area · Esc"
         case .window: return "Window · Click to capture · ⌥-click: isolated · Esc"
         case .fullScreen: return "Full Screen · Click display to capture · Esc"

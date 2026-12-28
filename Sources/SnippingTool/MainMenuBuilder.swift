@@ -17,6 +17,13 @@ enum MainMenuBuilder {
         onZoomActual: Selector,
         onOpenLibrary: Selector,
         onOpenSettings: Selector,
+        onDuplicate: Selector,
+        onBringForward: Selector,
+        onSendBackward: Selector,
+        onRotateLeft: Selector,
+        onRotateRight: Selector,
+        onFlipHorizontal: Selector,
+        onFlipVertical: Selector,
         target: AnyObject
     ) {
         let mainMenu = NSMenu()
@@ -79,8 +86,30 @@ enum MainMenuBuilder {
         copy1xItem.target = target
         editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(.separator())
+        for (title, action, key) in [
+            ("Duplicate", onDuplicate, "d"),
+            ("Bring Forward", onBringForward, "]"),
+            ("Send Backward", onSendBackward, "["),
+        ] {
+            editMenu.addItem(withTitle: title, action: action, keyEquivalent: key).target = target
+        }
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
+
+        // Image menu
+        let imageMenuItem = NSMenuItem()
+        let imageMenu = NSMenu(title: "Image")
+        for (title, action) in [
+            ("Rotate Left", onRotateLeft),
+            ("Rotate Right", onRotateRight),
+            ("Flip Horizontal", onFlipHorizontal),
+            ("Flip Vertical", onFlipVertical),
+        ] {
+            imageMenu.addItem(withTitle: title, action: action, keyEquivalent: "").target = target
+        }
+        imageMenuItem.submenu = imageMenu
+        mainMenu.addItem(imageMenuItem)
 
         // View menu
         let viewMenuItem = NSMenuItem()

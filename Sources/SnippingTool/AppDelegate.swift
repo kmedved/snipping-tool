@@ -38,7 +38,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusMenu: NSMenu?
     private var captureInFlight = false
     private var activeCountdownSeconds: Int = 0
-    private var lastRectangleSelection: (displayID: UInt32, localRect: CGRect)?
+    private var isCollecting = false
+    private var collected: [URL] = []
+    private var isReady = false
+    private var pendingURLs: [URL] = []
 
     init(selfTestOutputDir: URL?) {
         self.selfTestOutputDir = selfTestOutputDir
@@ -62,6 +65,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             onZoomActual: #selector(menuZoomActual),
             onOpenLibrary: #selector(menuOpenLibrary),
             onOpenSettings: #selector(menuOpenSettings),
+            onDuplicate: #selector(menuDuplicate),
+            onBringForward: #selector(menuBringForward),
+            onSendBackward: #selector(menuSendBackward),
+            onRotateLeft: #selector(menuRotateLeft),
+            onRotateRight: #selector(menuRotateRight),
+            onFlipHorizontal: #selector(menuFlipHorizontal),
+            onFlipVertical: #selector(menuFlipVertical),
             target: self
         )
 
@@ -75,18 +85,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         wireControllers()
         setupStatusItem()
-        registerCurrentHotkey()
+        registerHotkeys()
+        autoSaveStore.pruneEditableSnips()
 
         if captureEngine.hasScreenRecordingPermission {
             Task { @MainActor in
                 await captureEngine.warmUpIfAuthorized()
+                prewarmOverlay()
             }
         } else {
             onboardingController.show()
         }
+
+        isReady = true
+        let urls = pendingURLs
+        pendingURLs = []
+        handle(urls)
+    }
+
+    private func prewarmOverlay() {
+        if let layout = captureEngine.currentDisplayLayout() { overlayController.prewarm(layout: layout) }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        editorManager.confirmDiscardingUnsavedEdits() ? .terminateNow : .terminateCancel
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // Edits, and redactions above all, must reach the saved file before the process goes away.
+        editorManager.flushPendingEdits()
+        autoSaveStore.waitForPendingWrites()
         hotkeyManager.unregister()
         delayTimer.cancel()
         scrollingController.cancel()
@@ -112,8 +140,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func wireControllers() {
-        settings.onHotkeyChanged = { [weak self] _ in
-            self?.registerCurrentHotkey()
+        settings.onHotkeysChanged = { [weak self] in
+            self?.registerHotkeys()
+        }
+        captureEngine.onDisplaysChanged = { [weak self] in
+            self?.prewarmOverlay()
+        }
+        overlayController.onAidsChanged = { [weak self] loupe, guides in
+            self?.settings.overlayLoupe = loupe
+            self?.settings.overlayGuides = guides
         }
 
         editorManager.onRequestNewSnip = { [weak self] in
@@ -140,6 +175,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         editorManager.onPinImage = { [weak self] img, scale, date in
             self?.pinImage(img, scaleFactor: scale, createdAt: date)
         }
+        editorManager.onCopyPath = { [weak self] url in
+            self?.copyPath(of: url)
+        }
+        editorManager.onRunCommand = { [weak self] doc, image in
+            self?.runSnipCommand(on: image, scaleFactor: doc.scaleFactor, displayGeometry: nil)
+        }
         editorManager.onAddCapture = { [weak self] ctrl, dir in
             self?.triggerSnip(
                 fromOwnWindow: true,
@@ -153,6 +194,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         autoSaveStore.onFileOverwritten = { [weak self] url in
             self?.libraryController.invalidateThumbnail(for: url)
+            self?.editorManager.fileWasOverwritten(url)
+        }
+        autoSaveStore.onFileReplaced = { [weak self] url in
+            self?.editorManager.savedSnipWasReplaced(url)
         }
 
         settingsController.onOpenPermissions = { [weak self] in
@@ -166,7 +211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if isRecording {
                 self.hotkeyManager.unregister()
             } else {
-                self.registerCurrentHotkey()
+                self.registerHotkeys()
             }
         }
 
@@ -189,6 +234,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             else { return }
             self.pinImage(srgb, scaleFactor: entry.scaleFactor, createdAt: entry.createdAt)
         }
+        libraryController.onCopyPath = { [weak self] entry in
+            self?.copyPath(of: entry.fileURL)
+        }
+        libraryController.onCollect = { [weak self] entry in
+            self?.collect(entry.fileURL, displayGeometry: nil)
+        }
         libraryController.onOpenFolder = { [weak self] in
             self?.menuOpenScreenshotsFolder()
         }
@@ -207,16 +258,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func registerCurrentHotkey() {
-        let ok = hotkeyManager.register(combo: settings.hotkey) { [weak self] in
-            self?.triggerSnip(fromOwnWindow: false)
-        }
-        if ok {
-            settings.hotkeyRegistrationError = nil
-        } else {
-            settings.hotkeyRegistrationError = "Shortcut \(settings.hotkey.displayString) is unavailable or reserved by macOS. Pick another shortcut."
+    private func registerHotkeys() {
+        settings.refusedHotkeys = hotkeyManager.register(settings.allHotkeys) { [weak self] action in
+            self?.perform(action)
         }
         statusItem?.button?.toolTip = "Click to snip (\(settings.hotkey.displayString)) · Right-click for menu"
+    }
+
+    private func perform(_ action: HotkeyAction) {
+        switch action {
+        case .snip: triggerSnip(fromOwnWindow: false)
+        case .repeatArea: repeatLastAreaCapture()
+        case .fullScreen: captureCurrentDisplay()
+        case .textScan: triggerSnip(fromOwnWindow: false, overrideMode: .ocrQR)
+        case .scrolling: triggerSnip(fromOwnWindow: false, overrideMode: .scrolling)
+        case .quickCopy: triggerSnip(fromOwnWindow: false, action: .copy)
+        case .quickSave: triggerSnip(fromOwnWindow: false, action: .save)
+        case .collect: isCollecting ? copyCollection() : startCollecting()
+        }
+    }
+
+    // MARK: - snip:// Links & Files Opened From Finder
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        // Links that launch the app arrive before it has finished starting.
+        if isReady { handle(urls) } else { pendingURLs += urls }
+    }
+
+    /// `snip://capture?mode=window&then=copy`, `snip://repeat`, `snip://display`, `snip://collect`,
+    /// `snip://library`, `snip://open?path=/…`. Links can start things but never supply a command to run.
+    private func handle(_ urls: [URL]) {
+        for url in urls {
+            if url.isFileURL {
+                openImageFile(url)
+                continue
+            }
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            func value(_ name: String) -> String? { query.first { $0.name == name }?.value }
+            switch url.host()?.lowercased() {
+            case "capture", nil, "":
+                let mode: CaptureMode?
+                switch value("mode")?.lowercased() {
+                case "rectangle", "area", "region": mode = .rectangle
+                case "window": mode = .window
+                case "freeform": mode = .freeform
+                case "fullscreen": mode = .fullScreen
+                case "scrolling": mode = .scrolling
+                case "text", "ocr", "qr": mode = .ocrQR
+                default: mode = nil
+                }
+                let action: SnipAction
+                switch value("then")?.lowercased() {
+                case "copy": action = .copy
+                case "save": action = .save
+                case "edit": action = .edit
+                case "pin": action = .pin
+                default: action = .standard
+                }
+                triggerSnip(fromOwnWindow: false, overrideMode: mode, action: action)
+            case "repeat": repeatLastAreaCapture()
+            case "display": captureCurrentDisplay()
+            case "collect": perform(.collect)
+            case "library": libraryController.show()
+            case "open":
+                if let path = value("path") { openImageFile(URL(fileURLWithPath: (path as NSString).expandingTildeInPath)) }
+            default:
+                fputs("[SnippingTool] Ignoring unknown link \(url)\n", stderr)
+            }
+        }
     }
 
     // MARK: - Status Bar (Left-Click = Snip, Right-Click = Menu)
@@ -262,8 +371,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateStatusItemAppearance(button: NSStatusBarButton?, countdown: Int) {
         guard let button else { return }
-        button.image = NSImage(systemSymbolName: "scissors", accessibilityDescription: "Snipping Tool")
-        button.title = countdown > 0 ? " \(countdown)" : ""
+        button.image = NSImage(systemSymbolName: isCollecting ? "square.stack.3d.up.fill" : "scissors", accessibilityDescription: "Snipping Tool")
+        button.title = countdown > 0 ? " \(countdown)" : (isCollecting ? " \(collected.count)" : "")
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -287,6 +396,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(.separator())
         }
 
+        if isCollecting {
+            let copyAll = NSMenuItem(
+                title: collected.count == 1 ? "Copy 1 Collected Snip" : "Copy All \(collected.count) Collected Snips",
+                action: #selector(menuCopyCollection),
+                keyEquivalent: ""
+            )
+            copyAll.target = self
+            copyAll.isEnabled = !collected.isEmpty
+            menu.addItem(copyAll)
+            let stop = NSMenuItem(title: "Stop Collecting", action: #selector(menuStopCollecting), keyEquivalent: "")
+            stop.target = self
+            menu.addItem(stop)
+            menu.addItem(.separator())
+        }
+
         let snipItem = NSMenuItem(
             title: "New Snip (\(settings.hotkey.displayString))",
             action: #selector(menuNewSnipFromStatusBar),
@@ -305,8 +429,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let repeatItem = NSMenuItem(title: "Repeat Last Area", action: #selector(menuRepeatLastArea), keyEquivalent: "")
         repeatItem.target = self
-        repeatItem.isEnabled = (lastRectangleSelection != nil)
+        repeatItem.isEnabled = (settings.lastRegion != nil)
         menu.addItem(repeatItem)
+
+        if !isCollecting {
+            let collectItem = NSMenuItem(title: "Collect Several Snips…", action: #selector(menuStartCollecting), keyEquivalent: "")
+            collectItem.target = self
+            menu.addItem(collectItem)
+        }
 
         menu.addItem(.separator())
 
@@ -445,6 +575,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         repeatLastAreaCapture()
     }
 
+    @objc private func menuStartCollecting() {
+        startCollecting()
+    }
+
+    @objc private func menuCopyCollection() {
+        copyCollection()
+    }
+
+    @objc private func menuStopCollecting() {
+        endCollecting()
+    }
+
+    @objc private func menuDuplicate() { editorManager.activeController?.duplicateSelection() }
+    @objc private func menuBringForward() { editorManager.activeController?.reorderSelection(forward: true) }
+    @objc private func menuSendBackward() { editorManager.activeController?.reorderSelection(forward: false) }
+    @objc private func menuRotateLeft() { editorManager.activeController?.reorient(.rotateLeft) }
+    @objc private func menuRotateRight() { editorManager.activeController?.reorient(.rotateRight) }
+    @objc private func menuFlipHorizontal() { editorManager.activeController?.reorient(.flipHorizontal) }
+    @objc private func menuFlipVertical() { editorManager.activeController?.reorient(.flipVertical) }
+
     @objc private func menuCancelTimer() {
         delayTimer.cancel()
         activeCountdownSeconds = 0
@@ -556,18 +706,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.image]
         panel.directoryURL = settings.autoSaveFolderURL
-        if panel.runModal() == .OK, let url = panel.url,
-           let data = try? Data(contentsOf: url),
-           let raw = ImageEncoder.decodeImage(data),
-           let srgb = ImageEncoder.convertToSRGB(raw)
-        {
-            var scale: CGFloat = 1.0
-            if let dpi = ImageEncoder.readImageDPI(data), dpi.dpiWidth > 100 {
-                scale = CGFloat((dpi.dpiWidth / 72.0).rounded())
-            }
-            let doc = SnipDocument(baseImage: srgb, scaleFactor: scale, captureMode: .rectangle)
-            editorManager.openDocument(doc, autoSavedURL: url, copiedChangeCount: nil)
+        if panel.runModal() == .OK, let url = panel.url { openImageFile(url) }
+    }
+
+    /// Opens a file for editing without ever writing back to it; only Save As can replace the original.
+    private func openImageFile(_ url: URL) {
+        if editorManager.focusEditor(ofSavedSnip: url) { return }
+        autoSaveStore.waitForPendingWrites()
+        guard let data = try? Data(contentsOf: url),
+              let raw = ImageEncoder.decodeImage(data),
+              let srgb = ImageEncoder.convertToSRGB(raw)
+        else {
+            toastController.showBanner(
+                title: "Couldn't open that file",
+                subtitle: url.lastPathComponent,
+                symbol: "exclamationmark.triangle",
+                displayGeometry: captureEngine.currentDisplayLayout()?.displays.first
+            )
+            return
         }
+        var scale: CGFloat = 1.0
+        if let dpi = ImageEncoder.readImageDPI(data), dpi.dpiWidth > 100 {
+            scale = CGFloat((dpi.dpiWidth / 72.0).rounded())
+        }
+        let doc = SnipDocument(baseImage: srgb, scaleFactor: scale, captureMode: .rectangle)
+        editorManager.openDocument(doc, autoSavedURL: nil, originalFile: url, copiedChangeCount: nil)
     }
 
     private func openClipboardInEditor() {
@@ -585,10 +748,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func repeatLastAreaCapture() {
-        guard let last = lastRectangleSelection else {
+        guard let last = settings.lastRegion,
+              let geometry = captureEngine.currentDisplayLayout()?.display(forID: last.displayID)
+        else {
             triggerSnip(fromOwnWindow: false, overrideMode: .rectangle)
             return
         }
+        captureWithoutOverlay { [captureEngine, settings] in
+            let frame = try await captureEngine.captureSingleDisplay(displayID: last.displayID, showsCursor: settings.includeCursor)
+            let pixels = geometry.displayPixelRect(fromLocalFlippedRect: last.localRect)
+            guard let cropped = ImageEncoder.cropAndConvertToSRGB(frame, pixelRect: pixels) else {
+                throw CaptureEngineError.missingSDRImage(displayID: last.displayID)
+            }
+            return (SnipDocument(baseImage: cropped, scaleFactor: geometry.scaleFactor, captureMode: .rectangle), geometry)
+        }
+    }
+
+    /// Takes the whole display under the pointer immediately, with no overlay.
+    private func captureCurrentDisplay() {
+        captureWithoutOverlay { [captureEngine, settings] in
+            let (image, geometry) = try await captureEngine.captureCursorDisplay(showsCursor: settings.includeCursor)
+            return (SnipDocument(baseImage: image, scaleFactor: geometry.scaleFactor, captureMode: .fullScreen), geometry)
+        }
+    }
+
+    private func captureWithoutOverlay(_ capture: @escaping () async throws -> (SnipDocument, DisplayGeometry)) {
         guard !captureInFlight, !overlayController.isPresenting, !scrollingController.isCapturing else { return }
         guard captureEngine.hasScreenRecordingPermission else {
             onboardingController.show()
@@ -597,17 +781,123 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toastController.dismiss()
         captureInFlight = true
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.captureInFlight = false }
+            defer { self?.captureInFlight = false }
             do {
-                let snapshot = try await self.captureEngine.captureAllDisplays(excludingOwnApp: true)
-                guard let frame = snapshot.framesByDisplayID[last.displayID] else { return }
-                let pxRect = frame.geometry.displayPixelRect(fromLocalFlippedRect: last.localRect)
-                guard let cropped = ImageEncoder.cropAndConvertToSRGB(frame.image, pixelRect: pxRect) else { return }
-                let doc = SnipDocument(baseImage: cropped, scaleFactor: frame.geometry.scaleFactor, captureMode: .rectangle)
-                await self.handleCapturedDocument(doc, displayGeometry: frame.geometry, openEditorDirectly: false)
+                let (doc, geometry) = try await capture()
+                await self?.handleCapturedDocument(doc, displayGeometry: geometry, openEditorDirectly: false)
             } catch {
-                fputs("[SnippingTool] Repeat area failed: \(error.localizedDescription)\n", stderr)
+                self?.reportCaptureFailure(error)
+            }
+        }
+    }
+
+    private func reportCaptureFailure(_ error: any Error) {
+        fputs("[SnippingTool] Capture failed: \(error.localizedDescription)\n", stderr)
+        toastController.showBanner(
+            title: "Capture failed",
+            subtitle: error.localizedDescription,
+            symbol: "exclamationmark.triangle",
+            displayGeometry: captureEngine.currentDisplayLayout()?.displays.first
+        )
+    }
+
+    // MARK: - Collecting Several Snips
+
+    private func startCollecting() {
+        isCollecting = true
+        collected = []
+        updateStatusItemAppearance(button: statusItem?.button, countdown: 0)
+        toastController.showBanner(
+            title: "Collecting snips",
+            subtitle: "Snip as usual, then copy them all from the menu bar.",
+            symbol: "square.stack.3d.up",
+            displayGeometry: nil
+        )
+    }
+
+    private func collect(_ url: URL, displayGeometry: DisplayGeometry?) {
+        isCollecting = true
+        if !collected.contains(url) { collected.append(url) }
+        updateStatusItemAppearance(button: statusItem?.button, countdown: 0)
+        let shortcut = settings.extraHotkeys[.collect].map { "Press \($0.displayString)" } ?? "Right-click the menu bar icon"
+        toastController.showBanner(
+            title: collected.count == 1 ? "1 snip collected" : "\(collected.count) snips collected",
+            subtitle: "\(shortcut) to copy them all.",
+            symbol: "square.stack.3d.up",
+            displayGeometry: displayGeometry
+        )
+    }
+
+    private func copyCollection() {
+        autoSaveStore.waitForPendingWrites()
+        let files = collected.filter { FileManager.default.fileExists(atPath: $0.path) }
+        guard !files.isEmpty else {
+            endCollecting()
+            return
+        }
+        let copied = clipboardService.copyFiles(files)
+        toastController.showBanner(
+            title: copied ? (files.count == 1 ? "1 snip copied" : "\(files.count) snips copied") : "Couldn't copy the snips",
+            subtitle: copied ? "Paste them into a chat, a folder or a terminal." : "The clipboard refused them. Try again.",
+            symbol: copied ? "checkmark.circle.fill" : "exclamationmark.triangle",
+            displayGeometry: nil
+        )
+        if copied { endCollecting() }
+    }
+
+    private func endCollecting() {
+        isCollecting = false
+        collected = []
+        updateStatusItemAppearance(button: statusItem?.button, countdown: 0)
+    }
+
+    // MARK: - File Paths & the User's Command
+
+    private func copyPath(of url: URL) {
+        autoSaveStore.waitForPendingWrites()
+        clipboardService.copyText(url.path)
+    }
+
+    /// Writes `image` to a throwaway file and runs the command on that, so an edited picture is what gets sent.
+    private func runSnipCommand(on image: CGImage, scaleFactor: CGFloat, displayGeometry: DisplayGeometry?) {
+        let clipboard = NSPasteboard.general.changeCount
+        var file: URL?
+        file = autoSaveStore.saveInBackground(image: image, scaleFactor: scaleFactor, inLibrary: false) { [weak self] saved in
+            guard saved, let file else { return }
+            self?.runSnipCommand(on: file, clipboardAtStart: clipboard, displayGeometry: displayGeometry)
+        }
+    }
+
+    private func runSnipCommand(on file: URL, clipboardAtStart: Int, displayGeometry: DisplayGeometry?) {
+        let command = settings.snipCommand
+        Task { @MainActor [weak self] in
+            let result = await SnipCommand.run(command, file: file)
+            guard let self else { return }
+            if result.exitCode != 0 {
+                let detail = result.errorOutput.split(whereSeparator: \.isNewline).last.map(String.init)
+                fputs("[SnippingTool] Snip command failed (\(result.exitCode)): \(result.errorOutput)\n", stderr)
+                self.toastController.report(
+                    title: "Command failed (exit \(result.exitCode))",
+                    subtitle: detail ?? "It printed no error.",
+                    symbol: "exclamationmark.triangle",
+                    displayGeometry: displayGeometry
+                )
+            } else if let link = result.link {
+                // Never replace something copied while the command was running.
+                let copied = NSPasteboard.general.changeCount == clipboardAtStart && self.clipboardService.copyText(link)
+                self.toastController.report(
+                    title: copied ? "Link copied" : "Link ready",
+                    subtitle: link,
+                    symbol: "link",
+                    displayGeometry: displayGeometry
+                )
+            } else {
+                self.toastController.report(
+                    title: "Command finished",
+                    subtitle: file.lastPathComponent,
+                    symbol: "checkmark.circle.fill",
+                    displayGeometry: displayGeometry
+                )
             }
         }
     }
@@ -631,6 +921,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func triggerSnip(
         fromOwnWindow: Bool,
         overrideMode: CaptureMode? = nil,
+        action: SnipAction = .standard,
         compositeTarget: CompositeRequest? = nil
     ) {
         if overlayController.isPresenting {
@@ -677,6 +968,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self?.executeFreezeAndCapture(
                         openEditorDirectly: fromOwnWindow,
                         overrideMode: overrideMode,
+                        action: action,
                         compositeTarget: compositeTarget
                     )
                 }
@@ -685,6 +977,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             executeFreezeAndCapture(
                 openEditorDirectly: fromOwnWindow,
                 overrideMode: overrideMode,
+                action: action,
                 compositeTarget: compositeTarget
             )
         }
@@ -693,10 +986,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func executeFreezeAndCapture(
         openEditorDirectly: Bool,
         overrideMode: CaptureMode?,
+        action: SnipAction,
         compositeTarget: CompositeRequest?
     ) {
-        guard !captureInFlight else { return }
+        guard !captureInFlight, let layout = captureEngine.currentDisplayLayout() else { return }
         captureInFlight = true
+        let startedAt = CFAbsoluteTimeGetCurrent()
         let activity = ProcessInfo.processInfo.beginActivity(
             options: .userInitiated,
             reason: "Screen capture freeze"
@@ -714,54 +1009,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             let initialMode = overrideMode ?? self.settings.lastCaptureMode
 
-            if initialMode == .window {
-                Task { @MainActor [weak self] in
-                    await self?.captureEngine.refreshWindowsForIsolatedCapture()
-                }
-            }
-
-            do {
-                let snapshot = try await self.captureEngine.captureAllDisplays(excludingOwnApp: true)
-                self.overlayController.present(
-                    snapshot: snapshot,
-                    initialMode: initialMode,
+            // The screen dims at once, then each display freezes as its frame lands.
+            let token = self.overlayController.begin(
+                layout: layout,
+                initialMode: initialMode,
+                options: OverlayOptions(
                     windowCaptureIsolatedDefault: self.settings.windowCaptureIsolatedDefault,
-                    onModeChanged: { [weak self] newMode in
-                        // Persist core interactive modes only when not an override, and never trap
-                        // future hotkeys in one-shot modes (`fullScreen`/`scrolling`/`ocrQR`).
-                        if overrideMode == nil && compositeTarget == nil {
-                            switch newMode {
-                            case .rectangle, .freeform, .window:
-                                self?.settings.lastCaptureMode = newMode
-                            case .fullScreen, .scrolling, .ocrQR:
-                                break
-                            }
-                        }
-                        if newMode == .window {
-                            Task { @MainActor [weak self] in
-                                await self?.captureEngine.refreshWindowsForIsolatedCapture()
-                            }
-                        }
-                    },
-                    completion: { [weak self] outcome in
-                        guard let self else { return }
-                        Task { @MainActor in
-                            await self.handleOverlayOutcome(
-                                outcome,
-                                openEditorDirectly: openEditorDirectly,
-                                compositeTarget: compositeTarget
-                            )
+                    adjustByDefault: self.settings.adjustBeforeCapture && compositeTarget == nil,
+                    loupeAlwaysOn: self.settings.overlayLoupe,
+                    guidesOn: self.settings.overlayGuides,
+                    lastRegion: self.settings.lastRegion
+                ),
+                dimsImmediately: self.captureEngine.canExcludeOwnWindows,
+                startedAt: startedAt,
+                onModeChanged: { [weak self] newMode in
+                    // Persist core interactive modes only when not an override, and never trap
+                    // future hotkeys in one-shot modes (`fullScreen`/`scrolling`/`ocrQR`).
+                    if overrideMode == nil && compositeTarget == nil {
+                        switch newMode {
+                        case .rectangle, .freeform, .window:
+                            self?.settings.lastCaptureMode = newMode
+                        case .fullScreen, .scrolling, .ocrQR:
+                            break
                         }
                     }
+                },
+                completion: { [weak self] outcome in
+                    guard let self else { return }
+                    Task { @MainActor in
+                        await self.handleOverlayOutcome(
+                            outcome,
+                            openEditorDirectly: openEditorDirectly,
+                            requestedAction: action,
+                            compositeTarget: compositeTarget
+                        )
+                    }
+                }
+            )
+
+            do {
+                _ = try await self.captureEngine.captureAllDisplays(
+                    excludingOwnApp: true,
+                    showsCursor: self.settings.includeCursor,
+                    onWindows: { [weak self] in self?.overlayController.setWindows($0, for: token) },
+                    onFrame: { [weak self] in self?.overlayController.reveal($0, for: token) }
                 )
+                self.overlayController.hideDisplaysWithoutFrame(for: token)
+                // Isolated capture and rounded corners need fresh window handles; fetch them once the overlay is up.
+                Task { @MainActor [captureEngine = self.captureEngine] in
+                    await captureEngine.refreshWindowsForIsolatedCapture()
+                }
             } catch {
-                fputs("[SnippingTool] Capture failed: \(error.localizedDescription)\n", stderr)
-                self.toastController.showBanner(
-                    title: "Capture failed",
-                    subtitle: error.localizedDescription,
-                    symbol: "exclamationmark.triangle",
-                    displayGeometry: self.captureEngine.currentDisplayLayout()?.displays.first
-                )
+                self.overlayController.dismiss(outcome: nil)
+                self.reportCaptureFailure(error)
             }
         }
     }
@@ -769,13 +1069,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func handleOverlayOutcome(
         _ outcome: OverlayOutcome,
         openEditorDirectly: Bool,
+        requestedAction: SnipAction,
         compositeTarget: CompositeRequest?
     ) async {
         // Handle "Add Capture / Side-by-Side" bound specifically to this accepted capture request.
         if let compositeReq = compositeTarget {
             guard let controller = compositeReq.controller else { return }
             switch outcome {
-            case .captured(let image, let scale, _, _, _):
+            case .captured(let image, let scale, _, _, _, _):
                 controller.appendCompositeImage(image, additionScale: scale, direction: compositeReq.direction)
                 controller.showEmptyOrCurrent()
             case .capturedFrozenWindow(let candidate, let frozenCrop, let scale, _):
@@ -806,12 +1107,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .cancelled:
             fputs("[SnippingTool] Snip cancelled\n", stderr)
 
-        case .captured(let image, let scale, let mode, let geom, let localRect):
+        case .pickedColor(let hex, let geom):
+            clipboardService.copyText(hex)
+            toastController.showBanner(title: "\(hex) copied", subtitle: "Color under the pointer", symbol: "eyedropper", displayGeometry: geom)
+
+        case .captured(let image, let scale, let mode, let geom, let localRect, let action):
             if mode == .rectangle, let localRect {
-                lastRectangleSelection = (geom.displayID, localRect)
+                settings.lastRegion = OverlayRegion(displayID: geom.displayID, localRect: localRect)
             }
             let doc = SnipDocument(baseImage: image, scaleFactor: scale, captureMode: mode)
-            await handleCapturedDocument(doc, displayGeometry: geom, openEditorDirectly: openEditorDirectly)
+            await handleCapturedDocument(
+                doc,
+                displayGeometry: geom,
+                openEditorDirectly: openEditorDirectly,
+                action: action == .standard ? requestedAction : action
+            )
 
         case .capturedFrozenWindow(let candidate, let frozenCrop, let scale, let geom):
             let refined = await captureEngine.refineWindowCropCorners(
@@ -820,14 +1130,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 timeoutMs: 250
             )
             let doc = SnipDocument(baseImage: refined, scaleFactor: scale, captureMode: .window)
-            await handleCapturedDocument(doc, displayGeometry: geom, openEditorDirectly: openEditorDirectly)
+            await handleCapturedDocument(doc, displayGeometry: geom, openEditorDirectly: openEditorDirectly, action: requestedAction)
 
         case .requestedIsolatedWindow(let candidate, _, let scale, let geom):
             // Never silently export an occluded display crop when the user explicitly asked for isolated capture.
             do {
                 let finalImage = try await captureEngine.captureIsolatedWindow(windowID: candidate.windowID)
                 let doc = SnipDocument(baseImage: finalImage, scaleFactor: scale, captureMode: .window)
-                await handleCapturedDocument(doc, displayGeometry: geom, openEditorDirectly: openEditorDirectly)
+                await handleCapturedDocument(doc, displayGeometry: geom, openEditorDirectly: openEditorDirectly, action: requestedAction)
             } catch {
                 fputs("[SnippingTool] Isolated window capture failed: \(error.localizedDescription)\n", stderr)
                 toastController.showBanner(
@@ -843,7 +1153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self, let stitched, let display else { return }
                 Task { @MainActor in
                     let doc = SnipDocument(baseImage: stitched, scaleFactor: display.scaleFactor, captureMode: .scrolling)
-                    await self.handleCapturedDocument(doc, displayGeometry: display, openEditorDirectly: openEditorDirectly)
+                    await self.handleCapturedDocument(doc, displayGeometry: display, openEditorDirectly: openEditorDirectly, action: requestedAction)
                 }
             }
 
@@ -876,14 +1186,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private enum Presentation {
+        case toast, editor, banner, pin
+    }
+
     private func handleCapturedDocument(
         _ doc: SnipDocument,
         displayGeometry: DisplayGeometry,
-        openEditorDirectly: Bool
+        openEditorDirectly: Bool,
+        action: SnipAction = .standard
     ) async {
+        var copies = settings.autoCopyOnCapture
+        var saves = settings.autoSaveEnabled
+        var presentation: Presentation
+        switch settings.postHotkeyBehavior {
+        case .toast: presentation = .toast
+        case .openEditor: presentation = .editor
+        case .copyOnly: presentation = .banner
+        }
+        if openEditorDirectly { presentation = .editor }
+
+        switch action {
+        case .standard:
+            if presentation == .banner { copies = true }
+        case .copy:
+            copies = true
+            saves = false
+            presentation = .banner
+        case .save:
+            copies = false
+            saves = true
+            presentation = .banner
+        case .edit:
+            presentation = .editor
+        case .pin:
+            presentation = .pin
+        case .text:
+            await performInstantOCRorQR(on: doc.baseImage, displayGeometry: displayGeometry)
+            return
+        }
+        let collects = isCollecting && action == .standard && !openEditorDirectly
+        if collects { copies = false }
+
         var copiedChangeCount: Int?
         let copiedAt1x = settings.copyAt1x
-        if settings.autoCopyOnCapture {
+        if copies {
             let receipt = clipboardService.copyImage(
                 doc.baseImage,
                 scaleFactor: doc.scaleFactor,
@@ -899,15 +1246,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         // Reserve destination path synchronously & encode/write on background queue so UI opens immediately.
-        let autoSavedURL = autoSaveStore.reserveAndAutoSaveInBackground(
-            image: doc.baseImage,
-            scaleFactor: doc.scaleFactor,
-            createdAt: doc.createdAt
-        )
+        let runsCommand = settings.runCommandAutomatically && settings.hasSnipCommand
+        let clipboardAtStart = NSPasteboard.general.changeCount
+        var file: URL?
+        if saves || collects || runsCommand {
+            file = autoSaveStore.saveInBackground(
+                image: doc.baseImage,
+                scaleFactor: doc.scaleFactor,
+                createdAt: doc.createdAt,
+                inLibrary: saves
+            ) { [weak self] saved in
+                guard let self else { return }
+                if action == .save || !saved {
+                    self.toastController.report(
+                        title: saved ? "Snip saved" : "Couldn't save the snip",
+                        subtitle: saved ? (file?.lastPathComponent ?? "") : "Check the folder in Settings → After Snip.",
+                        symbol: saved ? "checkmark.circle.fill" : "exclamationmark.triangle",
+                        displayGeometry: displayGeometry
+                    )
+                }
+                if saved, runsCommand, let file {
+                    self.runSnipCommand(on: file, clipboardAtStart: clipboardAtStart, displayGeometry: displayGeometry)
+                }
+            }
+        }
+        let autoSavedURL = saves ? file : nil
 
-        if openEditorDirectly || settings.postHotkeyBehavior == .openEditor {
+        if collects, let file {
+            collect(file, displayGeometry: displayGeometry)
+            return
+        }
+
+        switch presentation {
+        case .editor:
             editorManager.openDocument(doc, autoSavedURL: autoSavedURL, copiedChangeCount: copiedChangeCount)
-        } else if settings.postHotkeyBehavior == .toast {
+
+        case .pin:
+            pinImage(doc.baseImage, scaleFactor: doc.scaleFactor, createdAt: doc.createdAt)
+
+        case .banner:
+            guard action != .save else { return }
+            let copied = copiedChangeCount != nil
+            toastController.showBanner(
+                title: copied ? (copiedAt1x ? "Snip copied at 1×" : "Snip copied to clipboard") : "Couldn't copy the snip",
+                subtitle: copied ? "\(doc.baseImage.width) × \(doc.baseImage.height) px" : "The clipboard refused it. Try again.",
+                symbol: copied ? "checkmark.circle.fill" : "exclamationmark.triangle",
+                displayGeometry: displayGeometry
+            )
+
+        case .toast:
             toastController.show(
                 document: doc,
                 copiedToClipboard: copiedChangeCount != nil,
@@ -943,14 +1330,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         suggestedDate: doc.createdAt,
                         attachedTo: nil
                     )
-                }
-            )
-        } else if settings.postHotkeyBehavior == .copyOnly {
-            toastController.showBanner(
-                title: copiedAt1x ? "Snip copied at 1×" : "Snip copied to clipboard",
-                subtitle: "\(doc.baseImage.width) × \(doc.baseImage.height) px",
-                symbol: "checkmark.circle.fill",
-                displayGeometry: displayGeometry
+                },
+                onCopyPath: autoSavedURL.map { url in { [weak self] in self?.copyPath(of: url) } },
+                onRunCommand: settings.hasSnipCommand && !runsCommand
+                    ? { [weak self] in self?.runSnipCommand(on: doc.baseImage, scaleFactor: doc.scaleFactor, displayGeometry: displayGeometry) }
+                    : nil
             )
         }
     }

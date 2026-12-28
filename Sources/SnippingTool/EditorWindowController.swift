@@ -20,6 +20,12 @@ final class EditorWindowState {
     var justCopiedFlash: Bool = false
     var isDirtySinceLastCopy: Bool = false
     var hasUnsyncedAutoSaveEdits: Bool = false
+    /// Edits that live only in this window: no auto-saved file to update, and not copied or saved since.
+    var hasUnsavedEdits: Bool = false
+    /// File the user opened. Never written to except through Save As.
+    var originalFile: URL?
+    /// Another window or app replaced the saved snip this was editing, so this is now a separate version of it.
+    var isSeparateVersion: Bool = false
     var lastWriteChangeCount: Int?
     var canUndo: Bool = false
     var canRedo: Bool = false
@@ -34,9 +40,15 @@ final class EditorWindowState {
     var highlighterWidthPt: Double = 18.0
     var textFontSizePt: Double = 18.0
     var shapeFilled: Bool = false
+    var shapeFillColor: SRGBColor?
     var textHasBackdrop: Bool = true
-    var backdrop: BackdropPreset = .none
+    var textBackgroundColor: SRGBColor?
+    var backdrop: BackdropStyle = .none
+    var cropAspect: CropAspect = .free
     var isCropping: Bool = false
+    var selection: Annotation?
+    /// Half-typed hex values, keyed by color grid.
+    var hexDrafts: [String: String] = [:]
     var hasSelection: Bool = false
     var isBusyOCR: Bool = false
     var sampledColorHex: String?
@@ -53,6 +65,14 @@ final class EditorWindowState {
     var showZoomPopover: Bool = false
     var showBackdropPopover: Bool = false
     var showResizePopover: Bool = false
+    var showSelectionPopover: Bool = false
+
+    var shapeFill: SRGBColor? { shapeFilled ? (shapeFillColor ?? strokeColor) : nil }
+
+    var textBackground: TextBackground {
+        guard textHasBackdrop else { return .none }
+        return textBackgroundColor.map { .color($0) } ?? .auto
+    }
 
     // Resize popover input fields
     var resizeWidthInput: String = ""
@@ -75,6 +95,8 @@ final class EditorWindowState {
         showZoomPopover = false
         showBackdropPopover = false
         showResizePopover = false
+        showSelectionPopover = false
+        hexDrafts = [:]
     }
 }
 
@@ -144,36 +166,6 @@ private struct CompactDragHandleRepresentable: NSViewRepresentable {
     }
 }
 
-/// Reusable color palette grid for Windows 11-style tool popovers.
-private struct ColorSwatchGridView: View {
-    let colors: [SRGBColor]
-    let selected: SRGBColor
-    let onSelect: (SRGBColor) -> Void
-
-    private let cols = Array(repeating: GridItem(.fixed(24), spacing: 8), count: 6)
-
-    var body: some View {
-        LazyVGrid(columns: cols, spacing: 8) {
-            ForEach(colors, id: \.self) { swatch in
-                let isSelected = (swatch == selected)
-                Button {
-                    onSelect(swatch)
-                } label: {
-                    Circle()
-                        .fill(Color(cgColor: swatch.cgColor))
-                        .frame(width: 22, height: 22)
-                        .overlay(
-                            Circle()
-                                .strokeBorder(isSelected ? Color.accentColor : Color.primary.opacity(0.24), lineWidth: isSelected ? 2.5 : 1)
-                        )
-                        .scaleEffect(isSelected ? 1.08 : 1.0)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-    }
-}
-
 /// Single-row Windows 11 Snipping Tool command bar with clean icon buttons and flyout popovers.
 private struct Win11CommandBarView: View {
     let settings: SettingsStore
@@ -187,7 +179,13 @@ private struct Win11CommandBarView: View {
     let onScreenColorSampler: () -> Void
     let onUndo: () -> Void
     let onRedo: () -> Void
-    let onSelectBackdrop: (BackdropPreset) -> Void
+    let onUpdateSelection: (_ key: String, _ change: @escaping (Annotation) -> Annotation) -> Void
+    let onDuplicateSelection: () -> Void
+    let onReorderSelection: (_ forward: Bool) -> Void
+    let onSelectBackdrop: (BackdropStyle) -> Void
+    let onReorient: (ImageTransforms.Orientation) -> Void
+    let onCopyPath: () -> Void
+    let onRunCommand: () -> Void
     let onPin: () -> Void
     let onCopy: () -> Void
     let onCopy1x: () -> Void
@@ -484,6 +482,24 @@ private struct Win11CommandBarView: View {
                     }
 
                     if state.hasSelection {
+                        toolbarIconButton(
+                            symbol: "slider.horizontal.3",
+                            active: state.showSelectionPopover,
+                            accentUnderline: state.selection?.color,
+                            help: "Style, Duplicate & Reorder Selected"
+                        ) {
+                            let next = !state.showSelectionPopover
+                            state.closeAllPopovers()
+                            state.showSelectionPopover = next
+                        }
+                        .popover(isPresented: Binding(get: { state.showSelectionPopover }, set: { state.showSelectionPopover = $0 }), arrowEdge: .bottom) {
+                            SelectionInspectorView(
+                                state: state,
+                                onUpdate: onUpdateSelection,
+                                onDuplicate: onDuplicateSelection,
+                                onReorder: onReorderSelection
+                            )
+                        }
                         toolbarIconButton(symbol: "trash", active: false, accentUnderline: nil, help: "Delete Selected (⌫)") {
                             onDeleteSelected()
                         }
@@ -516,7 +532,7 @@ private struct Win11CommandBarView: View {
                     // Backdrop / Pretty Framing popover
                     toolbarIconButton(
                         symbol: "sparkles.rectangle.stack",
-                        active: state.backdrop != .none || state.showBackdropPopover,
+                        active: state.backdrop.isVisible || state.showBackdropPopover,
                         accentUnderline: nil,
                         help: "Backdrop Frame & Shadow"
                     ) {
@@ -585,10 +601,20 @@ private struct Win11CommandBarView: View {
                             Button("Paste Clipboard Image Right") { onPasteSideBySide(.right) }
                             Button("Paste Clipboard Image Below") { onPasteSideBySide(.below) }
                         }
+                        Menu("Rotate & Flip") {
+                            Button("Rotate Left") { onReorient(.rotateLeft) }
+                            Button("Rotate Right") { onReorient(.rotateRight) }
+                            Button("Flip Horizontal") { onReorient(.flipHorizontal) }
+                            Button("Flip Vertical") { onReorient(.flipVertical) }
+                        }
                         Button("Resize Image…", action: onOpenResizePopover)
                         Button("Copy at 1× Scale (⌥⌘C)", action: onCopy1x)
                         if state.autoSavedURL != nil {
+                            Button("Copy File Path", action: onCopyPath)
                             Button("Reveal in Finder", action: onRevealFile)
+                        }
+                        if settings.hasSnipCommand {
+                            Button("Run Your Command on This Snip", action: onRunCommand)
                         }
                     }
 
@@ -698,7 +724,7 @@ private struct Win11CommandBarView: View {
             Text("Ballpoint Pen")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
-            ColorSwatchGridView(colors: SRGBColor.penPalette, selected: state.strokeColor) { color in
+            ColorSwatchGridView(id: "stroke", state: state, colors: SRGBColor.penPalette, selected: state.strokeColor) { color in
                 state.strokeColor = color
                 onToolParamsChanged()
             }
@@ -728,7 +754,7 @@ private struct Win11CommandBarView: View {
             Text("Highlighter")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
-            ColorSwatchGridView(colors: SRGBColor.highlighterPalette, selected: state.highlighterColor) { color in
+            ColorSwatchGridView(id: "highlighter", state: state, colors: SRGBColor.highlighterPalette, selected: state.highlighterColor) { color in
                 state.highlighterColor = color
                 onToolParamsChanged()
             }
@@ -764,9 +790,11 @@ private struct Win11CommandBarView: View {
             (.ellipse, "circle", "Oval (O)"),
             (.counter, "1.circle.fill", "Step ① (N)"),
             (.spotlight, "sun.max.fill", "Spotlight (S)"),
-            (.pixelate, "checkerboard.rectangle", "Pixelate (M)"),
             (.magnifier, "plus.magnifyingglass", "Magnifier (Z)"),
-            (.redact, "rectangle.fill", "Solid Redact (K)"),
+            (.pixelate, "checkerboard.rectangle", "Pixelate (M)"),
+            (.blur, "drop.halffull", "Blur (U)"),
+            (.redact, "rectangle.fill", "Redact (K)"),
+            (.redactOutside, "rectangle.inset.filled", "Keep Only (X)"),
         ]
         return VStack(alignment: .leading, spacing: 12) {
             Text("Shapes & Callouts")
@@ -800,13 +828,14 @@ private struct Win11CommandBarView: View {
                 }
             }
 
-            Text("Use Solid Redact (K) for secrets; Pixelate (M) is cosmetic.")
+            Text("Use Redact or Keep Only (blacks out everything else) for secrets. Pixelate and Blur are cosmetic.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             Divider()
 
-            ColorSwatchGridView(colors: SRGBColor.penPalette, selected: state.strokeColor) { color in
+            ColorSwatchGridView(id: "stroke", state: state, colors: SRGBColor.penPalette, selected: state.strokeColor) { color in
                 state.strokeColor = color
                 onToolParamsChanged()
             }
@@ -828,6 +857,12 @@ private struct Win11CommandBarView: View {
                     .font(.caption)
                 }
             }
+            if state.shapeFilled, state.activeTool == .rectangle || state.activeTool == .ellipse {
+                ColorSwatchGridView(id: "fill", state: state, colors: SRGBColor.penPalette, selected: state.shapeFill) { color in
+                    state.shapeFillColor = color
+                    onToolParamsChanged()
+                }
+            }
         }
         .padding(14)
         .frame(width: 264)
@@ -838,7 +873,7 @@ private struct Win11CommandBarView: View {
             Text("Text")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
-            ColorSwatchGridView(colors: SRGBColor.penPalette, selected: state.strokeColor) { color in
+            ColorSwatchGridView(id: "stroke", state: state, colors: SRGBColor.penPalette, selected: state.strokeColor) { color in
                 state.strokeColor = color
                 onToolParamsChanged()
             }
@@ -852,11 +887,18 @@ private struct Win11CommandBarView: View {
                     set: { state.textFontSizePt = $0; onToolParamsChanged() }
                 ), in: 12.0...42.0)
             }
-            Toggle("Contrasting pill background", isOn: Binding(
-                get: { state.textHasBackdrop },
-                set: { state.textHasBackdrop = $0; onToolParamsChanged() }
-            ))
-            .font(.caption)
+            Text("Background")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextBackgroundPicker(id: "textBackground", state: state, background: state.textBackground) { background in
+                state.textHasBackdrop = background != .none
+                if case .color(let color) = background {
+                    state.textBackgroundColor = color
+                } else {
+                    state.textBackgroundColor = nil
+                }
+                onToolParamsChanged()
+            }
         }
         .padding(14)
         .frame(width: 225)
@@ -868,11 +910,14 @@ private struct Win11CommandBarView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
 
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
                 ForEach(BackdropPreset.allCases, id: \.self) { preset in
-                    let active = (state.backdrop == preset)
+                    let active = (state.backdrop.preset == preset)
                     Button {
-                        onSelectBackdrop(preset)
+                        // Keep the frame settings when switching colors.
+                        var style = state.backdrop.isVisible ? state.backdrop : settings.lastBackdrop
+                        style.preset = preset
+                        onSelectBackdrop(style)
                     } label: {
                         VStack(spacing: 4) {
                             Group {
@@ -881,7 +926,9 @@ private struct Win11CommandBarView: View {
                                         .fill(Color.primary.opacity(0.08))
                                         .overlay(Image(systemName: "nosign").font(.caption).foregroundStyle(.secondary))
                                 } else {
-                                    let (c1, c2) = preset.gradientColors
+                                    let (c1, c2) = preset == .custom
+                                        ? (settings.lastBackdrop.customStart, settings.lastBackdrop.customEnd)
+                                        : preset.gradientColors
                                     RoundedRectangle(cornerRadius: 6)
                                         .fill(LinearGradient(
                                             colors: [Color(cgColor: c1.cgColor), Color(cgColor: c2.cgColor)],
@@ -898,14 +945,64 @@ private struct Win11CommandBarView: View {
                             Text(preset.displayName)
                                 .font(.system(size: 10))
                                 .foregroundStyle(.primary)
+                                .lineLimit(1)
                         }
                     }
                     .buttonStyle(.plain)
                 }
             }
+
+            if state.backdrop.isVisible {
+                if state.backdrop.preset == .custom {
+                    HStack(spacing: 8) {
+                        backdropColorButton("From", \.customStart)
+                        backdropColorButton("To", \.customEnd)
+                    }
+                }
+                Divider()
+                backdropSlider("Padding", \.padding, 0...2.5)
+                backdropSlider("Corners", \.cornerRadiusPt, 0...48)
+                backdropSlider("Shadow", \.shadow, 0...2)
+            }
         }
         .padding(14)
-        .frame(width: 230)
+        .frame(width: 290)
+    }
+
+    private func backdropColorButton(_ title: String, _ key: WritableKeyPath<BackdropStyle, SRGBColor>) -> some View {
+        Button {
+            ColorPanelBridge.shared.present(state.backdrop[keyPath: key]) { color in
+                var style = state.backdrop
+                style[keyPath: key] = color
+                onSelectBackdrop(style)
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(Color(cgColor: state.backdrop[keyPath: key].cgColor))
+                    .overlay(Circle().strokeBorder(Color.primary.opacity(0.24), lineWidth: 1))
+                    .frame(width: 14, height: 14)
+                Text(title).font(.caption)
+            }
+        }
+        .controlSize(.small)
+    }
+
+    private func backdropSlider(_ title: String, _ key: WritableKeyPath<BackdropStyle, Double>, _ range: ClosedRange<Double>) -> some View {
+        HStack {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: 54, alignment: .leading)
+            Slider(value: Binding(
+                get: { state.backdrop[keyPath: key] },
+                set: { value in
+                    var style = state.backdrop
+                    style[keyPath: key] = value
+                    onSelectBackdrop(style)
+                }
+            ), in: range)
+        }
     }
 
     // MARK: - Helpers
@@ -919,8 +1016,10 @@ private struct Win11CommandBarView: View {
         case .counter: return "1.circle.fill"
         case .spotlight: return "sun.max.fill"
         case .pixelate: return "checkerboard.rectangle"
+        case .blur: return "drop.halffull"
         case .magnifier: return "plus.magnifyingglass"
         case .redact: return "rectangle.fill"
+        case .redactOutside: return "rectangle.inset.filled"
         default: return "square.on.circle"
         }
     }
@@ -990,6 +1089,7 @@ private struct ContextualFloatingPillBar: View {
     let onScanQR: () -> Void
     let onExitTextActions: () -> Void
     let onSelectCropSubTool: (EditorTool) -> Void
+    let onSelectCropAspect: (CropAspect) -> Void
     let onApplyCrop: () -> Void
     let onCancelCrop: () -> Void
 
@@ -1058,6 +1158,13 @@ private struct ContextualFloatingPillBar: View {
                     .frame(width: 230)
 
                     if state.activeTool == .crop {
+                        Picker("Ratio", selection: Binding(get: { state.cropAspect }, set: { onSelectCropAspect($0) })) {
+                            ForEach(CropAspect.allCases, id: \.self) { Text($0.title).tag($0) }
+                        }
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .fixedSize()
+                        .help("Crop ratio. Drag past the edge to add empty space.")
                         Button("Apply", action: onApplyCrop)
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
@@ -1259,7 +1366,13 @@ private struct Win11StatusFooterView: View {
                 resizePopoverContent
             }
 
-            if let url = state.autoSavedURL {
+            if let url = state.originalFile {
+                Text(url.lastPathComponent)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .help("Your original file. Edits are only saved where you choose with Save As.")
+            } else if let url = state.autoSavedURL {
                 Button(action: onRevealFile) {
                     Text(url.lastPathComponent)
                         .font(.system(size: 11))
@@ -1340,7 +1453,7 @@ private struct Win11StatusFooterView: View {
 
     private var resizePopoverContent: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(state.backdrop == .none ? "Resize Snip" : "Resize Content (px, before backdrop)")
+            Text(!state.backdrop.isVisible ? "Resize Snip" : "Resize Content (px, before backdrop)")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
 
@@ -1467,6 +1580,18 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
     private var undoObservers: [NSObjectProtocol] = []
     private var ocrRequestCounter: UInt64 = 0
     private var isWindowClosed = false
+    /// Document revision a background save is writing right now.
+    private var savingRevision: UInt64?
+    /// Asks what to do with edits that couldn't be, or haven't been, saved. Replaced in the self-test.
+    var askAboutEdits: (_ message: String, _ detail: String) -> NSApplication.ModalResponse = { message, detail in
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.informativeText = detail
+        alert.addButton(withTitle: "Save As…")
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Don’t Save").hasDestructiveAction = true
+        return alert.runModal()
+    }
 
     var onRequestNewSnip: (() -> Void)?
     var onStartSpecificMode: ((CaptureMode) -> Void)?
@@ -1475,6 +1600,9 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
     var onOpenClipboard: (() -> Void)?
     var onRepeatLastArea: (() -> Void)?
     var onOpenLibrary: (() -> Void)?
+    var onOpenRecent: ((RecentSnipEntry) -> Void)?
+    var onCopyPath: ((URL) -> Void)?
+    var onRunCommand: ((SnipDocument, CGImage) -> Void)?
     var onPinImage: ((CGImage, CGFloat, Date) -> Void)?
     var onAddCapture: ((EditorWindowController, ImageTransforms.CompositeDirection) -> Void)?
     var onVisibilityChanged: ((Bool) -> Void)?
@@ -1482,6 +1610,7 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
 
     var isVisible: Bool { window?.isVisible == true }
     var nsWindow: NSWindow? { window }
+    var scrollCanvas: EditorCanvasDocumentView? { scrollView?.canvasView }
 
     init(settings: SettingsStore, autoSaveStore: AutoSaveStore, clipboardService: ClipboardService) {
         self.settings = settings
@@ -1514,7 +1643,9 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
         state.highlighterWidthPt = settings.lastHighlighterWidthPt
         state.textFontSizePt = settings.lastTextFontSizePt
         state.shapeFilled = settings.lastShapeFilled
+        state.shapeFillColor = settings.lastShapeFillColor
         state.textHasBackdrop = settings.lastTextHasBackdrop
+        state.textBackgroundColor = settings.lastTextBackgroundColor
     }
 
     func prepareWindowForTabbing() -> NSWindow {
@@ -1530,7 +1661,7 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
         showAndActivate()
     }
 
-    func openDocument(_ document: SnipDocument, autoSavedURL: URL?, copiedChangeCount: Int?) {
+    func openDocument(_ document: SnipDocument, autoSavedURL: URL?, originalFile: URL? = nil, copiedChangeCount: Int?) {
         ensureWindow()
         isWindowClosed = false
         ocrRequestCounter &+= 1
@@ -1540,12 +1671,19 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
         state.lastWriteChangeCount = copiedChangeCount
         state.isDirtySinceLastCopy = false
         state.hasUnsyncedAutoSaveEdits = false
+        state.originalFile = originalFile
+        state.isSeparateVersion = false
+        savingRevision = nil
+        setHasUnsavedEdits(false)
         state.copiedBadgeText = copiedChangeCount != nil ? "Copied ✓" : ""
         state.statusText = ""
         state.sampledColorHex = nil
         state.backdrop = document.backdrop
         state.isCropping = false
+        state.cropAspect = .free
         state.hasSelection = false
+        state.selection = nil
+        scrollView?.canvasView.cropAspectRatio = nil
 
         restorePersistedToolSettings()
         scrollView?.canvasView.activeTool = state.activeTool
@@ -1553,7 +1691,7 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
         scrollView?.canvasView.loadDocument(document)
         syncStateFromCanvas(isUserEdit: false)
         updateContentVisibility()
-        window?.title = autoSavedURL?.deletingPathExtension().lastPathComponent ?? "Snipping Tool"
+        window?.title = originalFile?.lastPathComponent ?? autoSavedURL?.deletingPathExtension().lastPathComponent ?? "Snipping Tool"
         showAndActivate()
 
         if let canvas = scrollView?.canvasView {
@@ -1566,22 +1704,6 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
                 self.window?.makeFirstResponder(canvas)
             }
         }
-    }
-
-    func openRecent(_ entry: RecentSnipEntry) {
-        guard let data = try? Data(contentsOf: entry.fileURL),
-              let raw = ImageEncoder.decodeImage(data),
-              let srgb = ImageEncoder.convertToSRGB(raw)
-        else {
-            return
-        }
-        let doc = SnipDocument(
-            baseImage: srgb,
-            scaleFactor: entry.scaleFactor,
-            captureMode: .rectangle,
-            createdAt: entry.createdAt
-        )
-        openDocument(doc, autoSavedURL: entry.fileURL, copiedChangeCount: nil)
     }
 
     // MARK: - Core Actions
@@ -1601,6 +1723,7 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
         }
         state.lastWriteChangeCount = receipt.changeCount
         state.isDirtySinceLastCopy = false
+        setHasUnsavedEdits(false)
         state.copiedBadgeText = downscaleTo1x ? "Copied (1×) ✓" : "Copied ✓"
         state.justCopiedFlash = true
         Task { @MainActor [weak self] in
@@ -1609,18 +1732,171 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    func saveCurrentAs() {
+    @discardableResult
+    func saveCurrentAs() -> Bool {
         scrollView?.canvasView.commitActiveTextIfNeeded()
-        guard let rendered = currentFlattenedImage(), let doc = scrollView?.canvasView.document else { return }
+        guard let rendered = currentFlattenedImage(), let doc = scrollView?.canvasView.document else { return false }
         syncAutoSavedFileIfNeeded(preRendered: rendered)
-        if let saved = autoSaveStore.presentSaveAsPanel(
+        guard let saved = autoSaveStore.presentSaveAsPanel(
             for: rendered,
             scaleFactor: doc.scaleFactor,
             suggestedDate: doc.createdAt,
+            originalFile: state.isSeparateVersion
+                ? state.originalFile.map {
+                    // Don't suggest replacing the newer version.
+                    $0.deletingLastPathComponent().appendingPathComponent($0.deletingPathExtension().lastPathComponent + " copy.png")
+                }
+                : state.originalFile,
+            ownSnip: state.autoSavedURL.map { ($0, doc) },
             attachedTo: window
-        ) {
-            state.statusText = "Saved \(saved.lastPathComponent)"
+        ) else { return false }
+        if let own = state.autoSavedURL, SavedSnipFiles.isSame(own, saved) { state.hasUnsyncedAutoSaveEdits = false }
+        if let original = state.originalFile, SavedSnipFiles.isSame(original, saved) { state.isSeparateVersion = false }
+        setHasUnsavedEdits(false)
+        state.statusText = "Saved \(saved.lastPathComponent)"
+        return true
+    }
+
+    // MARK: - Unsaved Edits
+
+    private func setHasUnsavedEdits(_ unsaved: Bool) {
+        state.hasUnsavedEdits = unsaved
+        window?.isDocumentEdited = unsaved
+    }
+
+    func isEditing(savedSnip url: URL) -> Bool {
+        guard !isWindowClosed, state.hasDocument, let own = state.autoSavedURL else { return false }
+        return SavedSnipFiles.isSame(own, url)
+    }
+
+    /// Stops writing to the saved snip, which now holds someone else's version. What is in this window becomes a
+    /// separate picture that closing asks about.
+    func detachFromSavedSnip() {
+        guard let url = state.autoSavedURL else { return }
+        let hasEdits = state.hasUnsyncedAutoSaveEdits || window?.undoManager?.canUndo == true
+        state.autoSavedURL = nil
+        state.hasUnsyncedAutoSaveEdits = false
+        state.originalFile = url
+        state.isSeparateVersion = true
+        state.statusText = "The saved file was changed elsewhere, so this window no longer updates it"
+        setHasUnsavedEdits(hasEdits)
+    }
+
+    /// Finishes saving to the auto-saved file before returning. Edits stay marked as unsaved if that fails.
+    private func saveToSavedSnipNow() -> (any Error)? {
+        guard state.hasUnsyncedAutoSaveEdits, let url = state.autoSavedURL, let doc = scrollView?.canvasView.document else { return nil }
+        do {
+            guard let rendered = currentFlattenedImage() else { throw SavedSnipError.encodingFailed }
+            try autoSaveStore.overwriteAutoSavedFileNow(at: url, with: rendered, document: doc)
+            state.hasUnsyncedAutoSaveEdits = false
+            setHasUnsavedEdits(false)
+            return nil
+        } catch {
+            reportFailedSave(error, url: url)
+            return error
         }
+    }
+
+    private func reportFailedSave(_ error: any Error, url: URL) {
+        fputs("[SnippingTool] Couldn't update \(url.lastPathComponent): \(error.localizedDescription)\n", stderr)
+        if case SavedSnipError.changedElsewhere = error {
+            detachFromSavedSnip()
+        } else {
+            window?.isDocumentEdited = true
+            state.statusText = "Couldn’t save to \(url.lastPathComponent)"
+        }
+    }
+
+    /// Saves what it can and asks about edits that exist only in this window. Returns false if the user cancels.
+    func confirmDiscardingUnsavedEdits() -> Bool {
+        guard !isWindowClosed else { return true }
+        scrollView?.canvasView.commitActiveTextIfNeeded()
+        // While the clipboard still holds this snip, the edited version goes back onto it and nothing is lost.
+        autoRecopyIfStillOwner()
+        let savedSnip = state.autoSavedURL
+        let failure = saveToSavedSnipNow()
+        guard failure != nil || state.hasUnsavedEdits, let window else { return true }
+
+        let message: String
+        let detail: String
+        if let failure, let savedSnip {
+            message = "Your edits to “\(savedSnip.lastPathComponent)” couldn’t be saved"
+            // macOS's full description names our temporary file; its reason alone is the useful part.
+            let reason = (failure as NSError).localizedFailureReason ?? failure.localizedDescription
+            detail = state.isSeparateVersion
+                ? "\(reason) You can save this version as a separate file."
+                : "\(reason) The saved file still shows the version before them, including anything you redacted since."
+        } else {
+            message = "Save your edits to “\(state.originalFile?.lastPathComponent ?? "this image")”?"
+            detail = "They aren’t saved or copied anywhere yet."
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        switch askAboutEdits(message, detail) {
+        case .alertFirstButtonReturn:
+            guard saveCurrentAs() else { return false }
+        case .alertThirdButtonReturn:
+            break
+        default:
+            return false
+        }
+        state.hasUnsyncedAutoSaveEdits = false
+        setHasUnsavedEdits(false)
+        return true
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        confirmDiscardingUnsavedEdits()
+    }
+
+    /// Writes any pending edits back to the auto-saved file.
+    func flushPendingEdits() {
+        guard !isWindowClosed else { return }
+        scrollView?.canvasView.commitActiveTextIfNeeded()
+        _ = saveToSavedSnipNow()
+    }
+
+    // MARK: - Pasted & Dropped Images, Selection
+
+    /// ⌘V reaches the window's delegate when no text field wants it.
+    @objc func paste(_ sender: Any?) {
+        guard state.hasDocument else {
+            onOpenClipboard?()
+            return
+        }
+        guard let (image, scale) = Self.readImageFromGeneralPasteboard() else {
+            state.statusText = "No image on the clipboard"
+            return
+        }
+        scrollView?.canvasView.addImageLayer(image, imageScale: scale)
+        state.statusText = "Image added. Drag it past the edge to widen the canvas."
+    }
+
+    private func handleDrop(_ images: [(image: CGImage, scale: CGFloat, file: URL?)], at windowPoint: NSPoint) {
+        guard state.hasDocument, let canvas = scrollView?.canvasView else {
+            guard let first = images.first else { return }
+            let doc = SnipDocument(baseImage: first.image, scaleFactor: first.scale, captureMode: .rectangle)
+            openDocument(doc, autoSavedURL: nil, originalFile: first.file, copiedChangeCount: nil)
+            if images.count > 1 { handleDrop(Array(images.dropFirst()), at: windowPoint) }
+            return
+        }
+        for item in images {
+            canvas.addImageLayer(item.image, imageScale: item.scale, centeredAt: canvas.convert(windowPoint, from: nil))
+        }
+    }
+
+    func duplicateSelection() { scrollView?.canvasView.duplicateSelection() }
+
+    func reorderSelection(forward: Bool) { scrollView?.canvasView.reorderSelection(forward: forward) }
+
+    func reorient(_ orientation: ImageTransforms.Orientation) {
+        scrollView?.canvasView.commitActiveTextIfNeeded()
+        guard let canvas = scrollView?.canvasView, let doc = canvas.document,
+              let content = DocumentRenderer.renderContent(doc),
+              let turned = ImageTransforms.reorient(content, orientation)
+        else { return }
+        let turns = orientation == .rotateLeft || orientation == .rotateRight
+        canvas.replaceWholeDocument(with: turned, actionName: turns ? "Rotate" : "Flip")
     }
 
     func pinCurrent() {
@@ -1684,7 +1960,10 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
     /// Reads an sRGB image and its logical DPI scale factor from the general pasteboard,
     /// opening real image files copied in Finder instead of Finder's file icon.
     static func readImageFromGeneralPasteboard() -> (image: CGImage, scaleFactor: CGFloat)? {
-        let pb = NSPasteboard.general
+        readImages(from: .general).first.map { ($0.image, $0.scale) }
+    }
+
+    static func readImages(from pb: NSPasteboard) -> [(image: CGImage, scale: CGFloat, file: URL?)] {
         func decodeWithScale(_ data: Data) -> (CGImage, CGFloat)? {
             guard let raw = ImageEncoder.decodeImage(data),
                   let srgb = ImageEncoder.convertToSRGB(raw)
@@ -1696,33 +1975,29 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
             return (srgb, scale)
         }
 
-        if let png = pb.data(forType: .png), let result = decodeWithScale(png) {
-            return result
-        }
-        if let tiff = pb.data(forType: .tiff), let result = decodeWithScale(tiff) {
-            return result
-        }
-        // If the user copied an image file in Finder, load its actual pixels rather than Finder's file icon.
-        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
-            for url in urls {
-                if let type = try? url.resourceValues(forKeys: [.contentTypeKey]).contentType,
-                   type.conforms(to: .image),
-                   let data = try? Data(contentsOf: url),
-                   let result = decodeWithScale(data)
-                {
-                    return result
-                }
+        // Files first: for an image copied in Finder the other types only hold its icon.
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
+            return urls.compactMap { url in
+                guard let type = try? url.resourceValues(forKeys: [.contentTypeKey]).contentType,
+                      type.conforms(to: .image),
+                      let data = try? Data(contentsOf: url),
+                      let (image, scale) = decodeWithScale(data)
+                else { return nil }
+                return (image, scale, url)
             }
-            // Don't fall through to `NSImage(pasteboard:)` for non-image files (that yields a Finder doc icon).
-            return nil
+        }
+        for type in [NSPasteboard.PasteboardType.png, .tiff] {
+            if let data = pb.data(forType: type), let (image, scale) = decodeWithScale(data) {
+                return [(image, scale, nil)]
+            }
         }
         if let nsImg = NSImage(pasteboard: pb), let cg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil),
            let srgb = ImageEncoder.convertToSRGB(cg)
         {
             let scale = nsImg.size.width > 0 ? max(1.0, (CGFloat(cg.width) / nsImg.size.width).rounded()) : 1.0
-            return (srgb, scale)
+            return [(srgb, scale, nil)]
         }
-        return nil
+        return []
     }
 
     func performUndo() {
@@ -1962,21 +2237,36 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
         ocrRequestCounter &+= 1
         scrollView?.canvasView.commitActiveTextIfNeeded()
         autoRecopyIfStillOwner()
-        syncAutoSavedFileIfNeeded()
+        _ = saveToSavedSnipNow()
         onVisibilityChanged?(false)
         onClosed?(self)
     }
 
+    /// Saves to the auto-saved file in the background. The edits only stop counting as unsaved once they are on disk.
     private func syncAutoSavedFileIfNeeded(preRendered: CGImage? = nil) {
         guard state.hasUnsyncedAutoSaveEdits,
               let url = state.autoSavedURL,
-              let doc = scrollView?.canvasView.document,
+              let canvas = scrollView?.canvasView,
+              let doc = canvas.document,
+              savingRevision != canvas.documentRevision,
               let rendered = preRendered ?? currentFlattenedImage()
         else {
             return
         }
-        state.hasUnsyncedAutoSaveEdits = false
-        autoSaveStore.overwriteAutoSavedFile(at: url, with: rendered, scaleFactor: doc.scaleFactor)
+        let revision = canvas.documentRevision
+        savingRevision = revision
+        autoSaveStore.overwriteAutoSavedFile(at: url, with: rendered, document: doc) { [weak self] result in
+            guard let self, self.state.autoSavedURL == url else { return }
+            if self.savingRevision == revision { self.savingRevision = nil }
+            guard self.scrollView?.canvasView.documentRevision == revision else { return }
+            switch result {
+            case .success:
+                self.state.hasUnsyncedAutoSaveEdits = false
+                self.window?.isDocumentEdited = false
+            case .failure(let error):
+                if self.state.hasUnsyncedAutoSaveEdits { self.reportFailedSave(error, url: url) }
+            }
+        }
     }
 
     private func autoRecopyIfStillOwner() {
@@ -1996,6 +2286,7 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
         guard receipt.writeSucceeded else { return }
         state.lastWriteChangeCount = receipt.changeCount
         state.isDirtySinceLastCopy = false
+        setHasUnsavedEdits(false)
         state.copiedBadgeText = settings.copyAt1x ? "Copied (1×) ✓" : "Copied ✓"
     }
 
@@ -2024,7 +2315,9 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
         settings.lastHighlighterWidthPt = state.highlighterWidthPt
         settings.lastTextFontSizePt = state.textFontSizePt
         settings.lastShapeFilled = state.shapeFilled
+        settings.lastShapeFillColor = state.shapeFillColor
         settings.lastTextHasBackdrop = state.textHasBackdrop
+        settings.lastTextBackgroundColor = state.textBackgroundColor
 
         guard let canvas = scrollView?.canvasView else { return }
         canvas.strokeColor = state.strokeColor
@@ -2032,8 +2325,8 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
         canvas.strokeWidthPt = CGFloat(state.strokeWidthPt)
         canvas.highlighterWidthPt = CGFloat(state.highlighterWidthPt)
         canvas.textFontSizePt = CGFloat(state.textFontSizePt)
-        canvas.shapeFilled = state.shapeFilled
-        canvas.textHasBackdrop = state.textHasBackdrop
+        canvas.shapeFill = state.shapeFill
+        canvas.textBackground = state.textBackground
     }
 
     private func currentFlattenedImage() -> CGImage? {
@@ -2064,9 +2357,20 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
             state.isDirtySinceLastCopy = true
             if state.autoSavedURL != nil {
                 state.hasUnsyncedAutoSaveEdits = true
+            } else {
+                setHasUnsavedEdits(true)
             }
             state.copiedBadgeText = "Edited · ⌘C"
         }
+    }
+
+    /// A file this window may be showing, as a thumbnail or as the picture it was opened from, holds something new.
+    func fileWasOverwritten(_ url: URL) {
+        if let original = state.originalFile, SavedSnipFiles.isSame(original, url) { state.isSeparateVersion = true }
+        for cached in Array(state.recentThumbnails.keys) where SavedSnipFiles.isSame(cached, url) {
+            state.recentThumbnails.removeValue(forKey: cached)
+        }
+        if !state.hasDocument, isVisible { loadRecentThumbnails() }
     }
 
     private func loadRecentThumbnails() {
@@ -2113,7 +2417,7 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
         guard window == nil else { return }
 
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 960, height: 660),
+            contentRect: NSRect(x: 0, y: 0, width: 1000, height: 680),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
@@ -2141,10 +2445,26 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
                 onScreenColorSampler: { [weak self] in self?.launchScreenColorSampler() },
                 onUndo: { [weak self] in self?.performUndo() },
                 onRedo: { [weak self] in self?.performRedo() },
-                onSelectBackdrop: { [weak self] preset in
-                    self?.state.backdrop = preset
-                    self?.scrollView?.canvasView.setBackdrop(preset)
-                    DispatchQueue.main.async { self?.scrollView?.zoomToFit() }
+                onUpdateSelection: { [weak self] key, change in self?.scrollView?.canvasView.updateSelection(key: key, change) },
+                onDuplicateSelection: { [weak self] in self?.duplicateSelection() },
+                onReorderSelection: { [weak self] forward in self?.reorderSelection(forward: forward) },
+                onSelectBackdrop: { [weak self] style in
+                    if style.isVisible { self?.settings.lastBackdrop = style }
+                    self?.state.backdrop = style
+                    self?.scrollView?.canvasView.setBackdrop(style)
+                },
+                onReorient: { [weak self] orientation in self?.reorient(orientation) },
+                onCopyPath: { [weak self] in
+                    guard let self, let url = self.state.autoSavedURL else { return }
+                    self.syncAutoSavedFileIfNeeded()
+                    self.onCopyPath?(url)
+                    self.state.statusText = "File path copied"
+                },
+                onRunCommand: { [weak self] in
+                    self?.scrollView?.canvasView.commitActiveTextIfNeeded()
+                    guard let self, let doc = self.scrollView?.canvasView.document, let image = self.currentFlattenedImage() else { return }
+                    self.onRunCommand?(doc, image)
+                    self.state.statusText = "Running your command…"
                 },
                 onPin: { [weak self] in self?.pinCurrent() },
                 onCopy: { [weak self] in self?.copyCurrent(downscaleTo1x: self?.settings.copyAt1x ?? false) },
@@ -2181,7 +2501,8 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
         topSep.boxType = .separator
         topSep.translatesAutoresizingMaskIntoConstraints = false
 
-        let centerContainer = NSView()
+        let centerContainer = ImageDropView()
+        centerContainer.onDrop = { [weak self] images, point in self?.handleDrop(images, at: point) }
         centerContainer.translatesAutoresizingMaskIntoConstraints = false
 
         let sv = EditorCanvasScrollView(frame: .zero)
@@ -2195,6 +2516,12 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
         }
         sv.canvasView.onSelectionChanged = { [weak self] selID in
             self?.state.hasSelection = (selID != nil)
+            self?.state.selection = self?.scrollView?.canvasView.selectedAnnotation
+            if selID == nil { self?.state.showSelectionPopover = false }
+        }
+        sv.canvasView.onCanvasResized = { [weak self] in
+            guard let sv = self?.scrollView, sv.isFitted else { return }
+            sv.zoomToFit()
         }
         sv.canvasView.onCropStateChanged = { [weak self] cropping in
             self?.state.isCropping = cropping
@@ -2212,7 +2539,7 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
         sv.canvasView.onEscapeEmptyPressed = { [weak self] in
             guard let self, self.settings.escCopiesAndClosesEditor else { return }
             self.copyCurrent(downscaleTo1x: self.settings.copyAt1x)
-            self.window?.close()
+            self.window?.performClose(nil)
         }
         centerContainer.addSubview(sv)
         self.scrollView = sv
@@ -2227,6 +2554,11 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
                 onScanQR: { [weak self] in self?.scanQRCode() },
                 onExitTextActions: { [weak self] in self?.selectTool(.select); self?.state.statusText = "" },
                 onSelectCropSubTool: { [weak self] tool in self?.selectTool(tool) },
+                onSelectCropAspect: { [weak self] aspect in
+                    guard let self, let canvas = self.scrollView?.canvasView, let doc = canvas.document else { return }
+                    self.state.cropAspect = aspect
+                    canvas.cropAspectRatio = aspect.ratio(original: doc.baseRect.size)
+                },
                 onApplyCrop: { [weak self] in
                     self?.scrollView?.canvasView.applyCrop()
                 },
@@ -2250,7 +2582,7 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
                 onStartOCRQR: { [weak self] in self?.onStartSpecificMode?(.ocrQR) },
                 onOpenClipboard: { [weak self] in self?.onOpenClipboard?() },
                 onOpenLibrary: { [weak self] in self?.onOpenLibrary?() },
-                onOpenRecent: { [weak self] entry in self?.openRecent(entry) }
+                onOpenRecent: { [weak self] entry in self?.onOpenRecent?(entry) }
             )
         )
         empty.translatesAutoresizingMaskIntoConstraints = false
@@ -2350,6 +2682,8 @@ final class EditorWindowController: NSObject, NSWindowDelegate {
             }
         }
     }
+
+    func refreshContextualBar() { updateContextualPillVisibility() }
 
     private func updateContextualPillVisibility() {
         let show = state.hasDocument && (

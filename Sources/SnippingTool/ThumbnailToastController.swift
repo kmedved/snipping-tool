@@ -235,6 +235,8 @@ final class ThumbnailToastController {
     private var panel: ToastPanel?
     private var dismissTask: Task<Void, Never>?
     private var isHovered = false
+    /// Title of the thumbnail toast on screen; `nil` while a plain banner or nothing is showing.
+    private weak var thumbnailTitle: NSTextField?
     private let dismissDelaySeconds: Double = 6.0
 
     func show(
@@ -246,7 +248,9 @@ final class ThumbnailToastController {
         onPin: @escaping () -> Void,
         onCopy1x: @escaping () -> Void,
         onOCR: @escaping () -> Void,
-        onSaveAs: @escaping () -> Void
+        onSaveAs: @escaping () -> Void,
+        onCopyPath: (() -> Void)?,
+        onRunCommand: (() -> Void)?
     ) {
         dismiss()
 
@@ -282,6 +286,7 @@ final class ThumbnailToastController {
         titleField.textColor = .white
         titleField.frame = NSRect(x: 32, y: toastH - 29, width: toastW - 64, height: 17)
         card.addSubview(titleField)
+        thumbnailTitle = titleField
 
         let closeBtn = makeIconBtn(symbol: "xmark", tooltip: "Dismiss", frame: NSRect(x: toastW - 30, y: toastH - 32, width: 22, height: 22)) { [weak self] in
             self?.dismiss()
@@ -303,10 +308,10 @@ final class ThumbnailToastController {
         let dimsLabel = NSTextField(labelWithString: "\(document.baseImage.width) × \(document.baseImage.height)")
         dimsLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         dimsLabel.textColor = NSColor.white.withAlphaComponent(0.60)
-        dimsLabel.frame = NSRect(x: 14, y: 12, width: 112, height: 16)
+        dimsLabel.frame = NSRect(x: 14, y: 12, width: 96, height: 16)
         card.addSubview(dimsLabel)
 
-        let actions: [(String, String, () -> Void)] = [
+        var actions: [(String, String, () -> Void)] = [
             ("pencil", "Annotate in Editor", { [weak self] in self?.dismiss(); onOpenEditor() }),
             ("pin", "Pin to Screen", { [weak self] in self?.dismiss(); onPin() }),
             ("1.square", "Copy at 1× Scale (Slack / Web)", { onCopy1x(); titleField.stringValue = "Copied at 1× scale!" }),
@@ -314,15 +319,34 @@ final class ThumbnailToastController {
             ("square.and.arrow.down", "Save As…", { [weak self] in self?.dismiss(); onSaveAs() }),
         ]
 
-        var x = toastW - 12 - CGFloat(actions.count) * 30
+        if let onCopyPath {
+            actions.append(("link", "Copy File Path", { onCopyPath(); titleField.stringValue = "File path copied" }))
+        }
+        if let onRunCommand {
+            actions.append(("terminal", "Run Your Command on This Snip", { onRunCommand(); titleField.stringValue = "Running command…" }))
+        }
+
+        let step: CGFloat = 28
+        var x = toastW - 12 - CGFloat(actions.count) * step
         for (symbol, tip, handler) in actions {
             let btn = makeIconBtn(symbol: symbol, tooltip: tip, frame: NSRect(x: x, y: 8, width: 26, height: 26), handler: handler)
             card.addSubview(btn)
-            x += 30
+            x += step
         }
 
         presentCard(card, width: toastW, height: toastH, on: displayGeometry)
         scheduleDismiss(after: dismissDelaySeconds)
+    }
+
+    /// Reports a result in the thumbnail toast if it is still up, otherwise as a banner.
+    func report(title: String, subtitle: String, symbol: String, displayGeometry: DisplayGeometry?) {
+        if panel != nil, let thumbnailTitle {
+            thumbnailTitle.stringValue = title
+            thumbnailTitle.toolTip = subtitle
+            if !isHovered { scheduleDismiss(after: 4.0) }
+        } else {
+            showBanner(title: title, subtitle: subtitle, symbol: symbol, displayGeometry: displayGeometry)
+        }
     }
 
     /// Shows a compact frosted confirmation toast (used by Instant OCR / QR Capture).
@@ -364,6 +388,7 @@ final class ThumbnailToastController {
         dismissTask?.cancel()
         dismissTask = nil
         isHovered = false
+        thumbnailTitle = nil
         if let p = panel {
             p.orderOut(nil)
             p.contentView = nil

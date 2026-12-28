@@ -88,10 +88,11 @@ private nonisolated func captureSDRImageWithTimeout(
 private nonisolated func captureSDRImage(
     _ box: SendableFilter,
     ignoreShadows: Bool = false,
-    includeChildWindows: Bool = true
+    includeChildWindows: Bool = true,
+    showsCursor: Bool = false
 ) async throws -> CGImage {
     let config = SCScreenshotConfiguration()
-    config.showsCursor = false
+    config.showsCursor = showsCursor
     config.ignoreShadows = ignoreShadows
     config.includeChildWindows = includeChildWindows
     config.dynamicRange = .sdr
@@ -113,7 +114,10 @@ final class CaptureEngine {
     private var screenObserver: NSObjectProtocol?
     private var didWarmUp = false
 
-    private static let excludedSystemOwners: Set<String> = [
+    /// Fires after the display list was refreshed for a screen configuration change.
+    var onDisplaysChanged: (() -> Void)?
+
+    private nonisolated static let excludedSystemOwners: Set<String> = [
         "Dock",
         "Window Server",
         "WindowManager",
@@ -129,6 +133,7 @@ final class CaptureEngine {
         ) { [weak self] _ in
             Task { @MainActor in
                 await self?.refreshCache()
+                self?.onDisplaysChanged?()
             }
         }
     }
@@ -142,6 +147,9 @@ final class CaptureEngine {
     var hasScreenRecordingPermission: Bool {
         CGPreflightScreenCaptureAccess()
     }
+
+    /// Whether captures can leave this app's own windows out, which lets the overlay appear before the shot is taken.
+    var canExcludeOwnWindows: Bool { cachedOwnApplication != nil }
 
     /// Pre-warms `SCDisplay` / `SCRunningApplication` cache and runs a single throwaway capture
     /// at launch (when permission is already granted) so the first user hotkey is fast.
@@ -258,7 +266,11 @@ final class CaptureEngine {
     }
 
     /// Lightweight single-display capture for Scrolling Capture polling (skips window-list snapshot and log spam).
-    func captureSingleDisplay(displayID: CGDirectDisplayID, excludingOwnApp: Bool = true) async throws -> CGImage {
+    func captureSingleDisplay(
+        displayID: CGDirectDisplayID,
+        excludingOwnApp: Bool = true,
+        showsCursor: Bool = false
+    ) async throws -> CGImage {
         guard hasScreenRecordingPermission else {
             throw CaptureEngineError.permissionDenied
         }
@@ -276,7 +288,7 @@ final class CaptureEngine {
                 exceptingWindows: []
             )
         )
-        return try await captureSDRImage(filterBox)
+        return try await captureSDRImage(filterBox, showsCursor: showsCursor)
     }
 
     func currentDisplayLayout() -> DisplaySpaceLayout? {
@@ -303,7 +315,7 @@ final class CaptureEngine {
     }
 
     /// Captures the single display currently containing the mouse cursor (used when Full Screen mode is preselected).
-    func captureCursorDisplay(excludingOwnApp: Bool = true) async throws -> (image: CGImage, geometry: DisplayGeometry) {
+    func captureCursorDisplay(excludingOwnApp: Bool = true, showsCursor: Bool = false) async throws -> (image: CGImage, geometry: DisplayGeometry) {
         guard hasScreenRecordingPermission else {
             throw CaptureEngineError.permissionDenied
         }
@@ -331,7 +343,7 @@ final class CaptureEngine {
                 exceptingWindows: []
             )
         )
-        let raw = try await captureSDRImage(filterBox)
+        let raw = try await captureSDRImage(filterBox, showsCursor: showsCursor)
         guard let srgb = ImageEncoder.convertToSRGB(raw) else {
             throw CaptureEngineError.missingSDRImage(displayID: targetGeom.displayID)
         }
@@ -339,7 +351,13 @@ final class CaptureEngine {
     }
 
     /// Captures all connected displays concurrently at full Retina pixel resolution.
-    func captureAllDisplays(excludingOwnApp: Bool = true) async throws -> FrozenScreenSnapshot {
+    /// `onWindows` and `onFrame` fire as each piece becomes ready, so the overlay never waits for the slowest display.
+    func captureAllDisplays(
+        excludingOwnApp: Bool = true,
+        showsCursor: Bool = false,
+        onWindows: (([WindowCandidate]) -> Void)? = nil,
+        onFrame: ((FrozenDisplayFrame) -> Void)? = nil
+    ) async throws -> FrozenScreenSnapshot {
         guard hasScreenRecordingPermission else {
             throw CaptureEngineError.permissionDenied
         }
@@ -374,13 +392,20 @@ final class CaptureEngine {
         }
         guard !pairs.isEmpty else { throw CaptureEngineError.noDisplaysFound }
 
+        // Snapshot the front-to-back window list alongside the frames, off the main thread.
+        let excludedPID: pid_t? = excludingOwnApp ? ProcessInfo.processInfo.processIdentifier : nil
+        let windowsTask = Task.detached(priority: .userInitiated) { Self.snapshotOnScreenWindows(excludingPID: excludedPID) }
+        if let onWindows {
+            Task { onWindows(await windowsTask.value) }
+        }
+
         let framesByID: [UInt32: FrozenDisplayFrame] = await withTaskGroup(
             of: (UInt32, FrozenDisplayFrame)?.self
         ) { group in
             for (geom, filterBox) in pairs {
                 group.addTask {
                     do {
-                        let image = try await captureSDRImage(filterBox)
+                        let image = try await captureSDRImage(filterBox, showsCursor: showsCursor)
                         let csName = (image.colorSpace?.name as String?) ?? "unknown"
                         let frame = FrozenDisplayFrame(
                             geometry: geom,
@@ -399,6 +424,7 @@ final class CaptureEngine {
             for await item in group {
                 if let (id, frame) = item {
                     collected[id] = frame
+                    onFrame?(frame)
                 }
             }
             return collected
@@ -407,8 +433,7 @@ final class CaptureEngine {
             throw CaptureEngineError.noDisplaysFound
         }
 
-        // Snapshot front-to-back z-ordered window list right after frame capture returns.
-        let windows = snapshotOnScreenWindows(excludingOwnPID: excludingOwnApp)
+        let windows = await windowsTask.value
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
 
         for frame in framesByID.values {
@@ -443,7 +468,7 @@ final class CaptureEngine {
     }
 
     /// Synchronous front-to-back window list via CGWindowListCopyWindowInfo.
-    func snapshotOnScreenWindows(excludingOwnPID: Bool) -> [WindowCandidate] {
+    private nonisolated static func snapshotOnScreenWindows(excludingPID: pid_t?) -> [WindowCandidate] {
         guard let rawList = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID
@@ -451,7 +476,6 @@ final class CaptureEngine {
             return []
         }
 
-        let myPID = ProcessInfo.processInfo.processIdentifier
         let popupMenuLayer = Int(CGWindowLevelForKey(.popUpMenuWindow))
         var result: [WindowCandidate] = []
 
@@ -466,14 +490,14 @@ final class CaptureEngine {
                 continue
             }
 
-            if excludingOwnPID && pid == myPID { continue }
+            if pid == excludingPID { continue }
             guard alpha > 0.01 else { continue }
             guard cgRect.width >= 40, cgRect.height >= 40 else { continue }
             // Keep normal application windows (layer 0) plus popup menus.
             guard layer == 0 || layer == popupMenuLayer else { continue }
 
             let ownerName = (entry[kCGWindowOwnerName as String] as? String) ?? ""
-            if Self.excludedSystemOwners.contains(ownerName) { continue }
+            if excludedSystemOwners.contains(ownerName) { continue }
             let title = (entry[kCGWindowName as String] as? String) ?? ""
 
             result.append(WindowCandidate(

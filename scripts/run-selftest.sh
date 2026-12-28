@@ -15,9 +15,9 @@ RUN_DIR="$(mktemp -d "$OUT_PARENT/run-XXXXXXXX")"
 LOG_FILE="$RUN_DIR/selftest.log"
 REPORT_FILE="$RUN_DIR/result.json"
 
-echo "Running in-app self-test via LaunchServices (30s timeout)..."
+echo "Running in-app self-test via LaunchServices (60s timeout)..."
 echo "Output directory: $RUN_DIR"
-perl -e 'alarm 30; exec @ARGV' \
+perl -e 'alarm 60; exec @ARGV' \
     open -n -W -g \
     --stdout "$LOG_FILE" \
     --stderr "$LOG_FILE" \

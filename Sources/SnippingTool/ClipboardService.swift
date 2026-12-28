@@ -108,6 +108,26 @@ final class ClipboardService {
     /// Strong retention table keyed by ObjectIdentifier until pasteboard finishes with the provider.
     private var activeProviders: [ObjectIdentifier: PNGPasteboardProvider] = [:]
 
+    /// Puts several snips on the clipboard at once: as files for Finder, chat apps and agents, and as a list of
+    /// paths for anything that only takes text, such as a terminal.
+    @discardableResult
+    func copyFiles(_ urls: [URL], to pasteboard: NSPasteboard = .general) -> Bool {
+        let items = urls.enumerated().map { index, url in
+            let item = NSPasteboardItem()
+            item.setString(url.absoluteString, forType: .fileURL)
+            if index == 0 { item.setString(urls.map(\.path).joined(separator: "\n"), forType: .string) }
+            return item
+        }
+        pasteboard.clearContents()
+        return pasteboard.writeObjects(items)
+    }
+
+    @discardableResult
+    func copyText(_ text: String, to pasteboard: NSPasteboard = .general) -> Bool {
+        pasteboard.clearContents()
+        return pasteboard.setString(text, forType: .string)
+    }
+
     @discardableResult
     func copyImage(
         _ image: CGImage,

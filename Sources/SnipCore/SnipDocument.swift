@@ -13,12 +13,12 @@ public enum CaptureMode: String, CaseIterable, Codable, Sendable {
 public struct DocumentSnapshot: Equatable, Sendable {
     public var annotations: [Annotation]
     public var cropRect: SnipPixelRect?
-    public var backdrop: BackdropPreset
+    public var backdrop: BackdropStyle
 
     public init(
         annotations: [Annotation] = [],
         cropRect: SnipPixelRect? = nil,
-        backdrop: BackdropPreset = .none
+        backdrop: BackdropStyle = .none
     ) {
         self.annotations = annotations
         self.cropRect = cropRect
@@ -34,7 +34,7 @@ public struct SnipDocument: Sendable {
     public let createdAt: Date
     public var annotations: [Annotation]
     public var cropRect: SnipPixelRect?
-    public var backdrop: BackdropPreset
+    public var backdrop: BackdropStyle
 
     public init(
         id: UUID = UUID(),
@@ -44,7 +44,7 @@ public struct SnipDocument: Sendable {
         createdAt: Date = Date(),
         annotations: [Annotation] = [],
         cropRect: SnipPixelRect? = nil,
-        backdrop: BackdropPreset = .none
+        backdrop: BackdropStyle = .none
     ) {
         self.id = id
         self.baseImage = baseImage
@@ -73,19 +73,26 @@ public struct SnipDocument: Sendable {
         return maxExisting + 1
     }
 
+    public var baseRect: CGRect {
+        CGRect(x: 0, y: 0, width: baseImage.width, height: baseImage.height)
+    }
+
+    /// Visible canvas in base-image coordinates. It can reach past the capture when the crop was widened
+    /// or an image layer was dragged over the edge; the extra area renders transparent.
+    public var contentRect: CGRect {
+        cropRect?.rect ?? baseRect
+    }
+
     public var contentPixelSize: CGSize {
-        if let cropRect {
-            return cropRect.rect.size
-        }
-        return CGSize(width: baseImage.width, height: baseImage.height)
+        contentRect.size
     }
 
     public var pixelSize: CGSize {
         let content = contentPixelSize
-        if backdrop == .none {
+        if !backdrop.isVisible {
             return content
         }
-        let pad = DocumentRenderer.backdropPaddingPx(forContentSize: content, scaleFactor: scaleFactor)
+        let pad = DocumentRenderer.backdropPaddingPx(forContentSize: content, scaleFactor: scaleFactor, style: backdrop)
         return CGSize(width: content.width + pad * 2, height: content.height + pad * 2)
     }
 

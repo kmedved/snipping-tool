@@ -36,6 +36,10 @@ struct SelfTestReport: Codable {
     let quickRedactDetectedCount: Int
     let redactedTextRemovedFromOCR: Bool
     let canvasInteractiveProbesPassed: Bool
+    var overlayAndEditorProbesPassed = false
+    var overlayRevealMsQuick: [Double] = []
+    var overlayRevealMsAfterIdle: [Double] = []
+    var overlayDimMs: [Double] = []
     let notes: [String]
 }
 
@@ -250,7 +254,7 @@ final class SelfTestRunner {
                                 text: sampleText,
                                 color: .black,
                                 fontSizePx: 36,
-                                hasBackdrop: false
+                                background: .none
                             ),
                         ]
                     )
@@ -292,7 +296,7 @@ final class SelfTestRunner {
                     scaleFactor: 2.0,
                     captureMode: .rectangle,
                     annotations: [
-                        .shape(id: UUID(), kind: .arrow, start: CGPoint(x: 120, y: 120), end: CGPoint(x: 340, y: 240), color: .white, lineWidthPx: 8, filled: false),
+                        .shape(id: UUID(), kind: .arrow, start: CGPoint(x: 120, y: 120), end: CGPoint(x: 340, y: 240), color: .white, lineWidthPx: 8, fill: nil),
                         .counter(id: UUID(), center: CGPoint(x: 110, y: 110), number: 1, color: .blue, radiusPx: 26),
                         .counter(id: UUID(), center: CGPoint(x: 560, y: 200), number: 2, color: .orange, radiusPx: 26),
                         .magnifier(id: UUID(), center: CGPoint(x: 720, y: 420), radiusPx: 80, zoom: 2.2),
@@ -312,6 +316,20 @@ final class SelfTestRunner {
                 }
             }
 
+            // 8. Overlay behaviour, file safety, hotkey-to-overlay latency, and pictures of the new UI.
+            let probes = SelfTestProbes(outDir: outDir, captureEngine: captureEngine, clipboardService: clipboardService)
+            probes.probeOverlay()
+            probes.probeEditorFiles()
+            probes.probeSavedSnipSafety()
+            await probes.probeLibraryThumbnail()
+            probes.probeHotkeys()
+            probes.probeMultiFileClipboard()
+            await probes.probeSnipCommand()
+            let latency = await probes.measureOverlayLatency(layout: layout)
+            await probes.renderPreviews(scaleFactor: primary.scaleFactor)
+            probes.cleanUp()
+            notes.append(contentsOf: probes.failures)
+
             let expectedDPI = Double(72.0 * primary.scaleFactor)
             let dpiOK = pbDPI.map { abs($0.dpiWidth - expectedDPI) < 0.5 && abs($0.dpiHeight - expectedDPI) < 0.5 } ?? false
             // macOS Pasteboard automatically synthesizes legacy compatibility aliases (e.g. Apple PNG / TIFF)
@@ -329,7 +347,8 @@ final class SelfTestRunner {
                 ocrMatched &&
                 quickRedactCount >= 1 &&
                 redactedRemoved &&
-                canvasProbesOK
+                canvasProbesOK &&
+                probes.failures.isEmpty
 
             if !pngDeclaredPrimary {
                 notes.append("Primary pasteboard type was not public.png: \(pbTypes)")
@@ -354,7 +373,7 @@ final class SelfTestRunner {
                 notes.append("Pasteboard PNG DPI mismatch: got \(String(describing: pbDPI)), expected \(expectedDPI)")
             }
 
-            let report = SelfTestReport(
+            var report = SelfTestReport(
                 status: allPassed ? "passed" : "failed",
                 permissionGranted: true,
                 bundlePath: bundlePath,
@@ -384,6 +403,10 @@ final class SelfTestRunner {
                 canvasInteractiveProbesPassed: canvasProbesOK,
                 notes: notes
             )
+            report.overlayAndEditorProbesPassed = probes.failures.isEmpty
+            report.overlayRevealMsQuick = latency.quick
+            report.overlayRevealMsAfterIdle = latency.idle
+            report.overlayDimMs = latency.dim
             writeReport(report)
         } catch {
             notes.append("Error: \(error.localizedDescription)")
@@ -539,7 +562,7 @@ final class SelfTestRunner {
             scaleFactor: 2.0,
             captureMode: .rectangle,
             annotations: [
-                .shape(id: arrowID, kind: .arrow, start: CGPoint(x: 100, y: 100), end: CGPoint(x: 300, y: 100), color: .red, lineWidthPx: 8, filled: false),
+                .shape(id: arrowID, kind: .arrow, start: CGPoint(x: 100, y: 100), end: CGPoint(x: 300, y: 100), color: .red, lineWidthPx: 8, fill: nil),
                 .spotlight(id: spotlightID, rect: CGRect(x: 80, y: 60, width: 260, height: 100)),
             ]
         )

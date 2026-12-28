@@ -72,6 +72,44 @@ public enum ImageTransforms {
         return ctx.makeImage()
     }
 
+    public enum Orientation: Sendable {
+        case rotateLeft
+        case rotateRight
+        case flipHorizontal
+        case flipVertical
+    }
+
+    /// Lossless quarter-turn rotation or mirror.
+    public static func reorient(_ image: CGImage, _ orientation: Orientation) -> CGImage? {
+        let w = CGFloat(image.width)
+        let h = CGFloat(image.height)
+        let turned = orientation == .rotateLeft || orientation == .rotateRight
+        let outW = turned ? image.height : image.width
+        let outH = turned ? image.width : image.height
+        guard let ctx = CGContext(
+            data: nil,
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bytesPerRow: outW * 4,
+            space: ImageEncoder.sRGBColorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .none
+        switch orientation {
+        case .rotateLeft:
+            ctx.concatenate(CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: h, ty: 0))
+        case .rotateRight:
+            ctx.concatenate(CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: w))
+        case .flipHorizontal:
+            ctx.concatenate(CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: w, ty: 0))
+        case .flipVertical:
+            ctx.concatenate(CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: h))
+        }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage()
+    }
+
     public enum CompositeDirection: Sendable {
         case right
         case below
