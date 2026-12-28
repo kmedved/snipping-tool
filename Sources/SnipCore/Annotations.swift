@@ -26,6 +26,27 @@ public struct SRGBColor: Equatable, Hashable, Codable, Sendable {
         SRGBColor(r: r * factor, g: g * factor, b: b * factor, a: a)
     }
 
+    /// Parses `#RGB`, `#RRGGBB` or `#RRGGBBAA` (leading `#` optional).
+    public init?(hex: String) {
+        var digits = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        if digits.hasPrefix("#") { digits.removeFirst() }
+        if digits.count == 3 { digits = digits.map { "\($0)\($0)" }.joined() }
+        guard digits.count == 6 || digits.count == 8, let value = UInt64(digits, radix: 16) else { return nil }
+        let rgba = digits.count == 8 ? value : (value << 8) | 0xFF
+        self.init(
+            r: Double((rgba >> 24) & 0xFF) / 255.0,
+            g: Double((rgba >> 16) & 0xFF) / 255.0,
+            b: Double((rgba >> 8) & 0xFF) / 255.0,
+            a: Double(rgba & 0xFF) / 255.0
+        )
+    }
+
+    public var hexString: String {
+        String(format: "#%02X%02X%02X", Int((r * 255).rounded()), Int((g * 255).rounded()), Int((b * 255).rounded()))
+    }
+
+    public var luma: Double { 0.2126 * r + 0.7152 * g + 0.0722 * b }
+
     public static let red = SRGBColor(r: 0.92, g: 0.22, b: 0.20)
     public static let orange = SRGBColor(r: 0.97, g: 0.52, b: 0.12)
     public static let yellow = SRGBColor(r: 1.00, g: 0.86, b: 0.08)
@@ -51,6 +72,12 @@ public enum BackdropPreset: String, CaseIterable, Codable, Equatable, Hashable, 
     case aurora
     case slate
     case softLight
+    case midnight
+    case peach
+    case forest
+    case rose
+    case graphite
+    case custom
 
     public var displayName: String {
         switch self {
@@ -60,6 +87,12 @@ public enum BackdropPreset: String, CaseIterable, Codable, Equatable, Hashable, 
         case .aurora: return "Aurora"
         case .slate: return "Slate"
         case .softLight: return "Clean Light"
+        case .midnight: return "Midnight"
+        case .peach: return "Peach"
+        case .forest: return "Forest"
+        case .rose: return "Rose"
+        case .graphite: return "Graphite"
+        case .custom: return "Custom"
         }
     }
 
@@ -71,7 +104,93 @@ public enum BackdropPreset: String, CaseIterable, Codable, Equatable, Hashable, 
         case .aurora: return (SRGBColor(r: 0.42, g: 0.24, b: 0.86), SRGBColor(r: 0.16, g: 0.68, b: 0.72))
         case .slate: return (SRGBColor(r: 0.16, g: 0.18, b: 0.23), SRGBColor(r: 0.27, g: 0.30, b: 0.38))
         case .softLight: return (SRGBColor(r: 0.92, g: 0.94, b: 0.97), SRGBColor(r: 0.84, g: 0.88, b: 0.94))
+        case .midnight: return (SRGBColor(r: 0.05, g: 0.07, b: 0.20), SRGBColor(r: 0.22, g: 0.16, b: 0.46))
+        case .peach: return (SRGBColor(r: 1.00, g: 0.80, b: 0.68), SRGBColor(r: 0.98, g: 0.62, b: 0.58))
+        case .forest: return (SRGBColor(r: 0.07, g: 0.30, b: 0.24), SRGBColor(r: 0.42, g: 0.66, b: 0.34))
+        case .rose: return (SRGBColor(r: 0.86, g: 0.24, b: 0.50), SRGBColor(r: 0.56, g: 0.28, b: 0.82))
+        case .graphite: return (SRGBColor(r: 0.09, g: 0.09, b: 0.10), SRGBColor(r: 0.20, g: 0.20, b: 0.22))
+        case .custom: return (SRGBColor(r: 0.18, g: 0.48, b: 0.96), SRGBColor(r: 0.66, g: 0.32, b: 0.94))
         }
+    }
+}
+
+/// A backdrop frame: gradient fill plus the padding, corner and shadow controls.
+public struct BackdropStyle: Equatable, Hashable, Codable, Sendable {
+    public var preset: BackdropPreset
+    /// Gradient stops used when `preset == .custom` (set both to one color for a flat fill).
+    public var customStart: SRGBColor
+    public var customEnd: SRGBColor
+    /// Multiplier on the automatic padding (0 = no padding, 1 = automatic).
+    public var padding: Double
+    public var cornerRadiusPt: Double
+    /// Multiplier on the default drop shadow (0 = none).
+    public var shadow: Double
+
+    public init(
+        preset: BackdropPreset,
+        customStart: SRGBColor = BackdropPreset.custom.gradientColors.0,
+        customEnd: SRGBColor = BackdropPreset.custom.gradientColors.1,
+        padding: Double = 1,
+        cornerRadiusPt: Double = 14,
+        shadow: Double = 1
+    ) {
+        self.preset = preset
+        self.customStart = customStart
+        self.customEnd = customEnd
+        self.padding = padding
+        self.cornerRadiusPt = cornerRadiusPt
+        self.shadow = shadow
+    }
+
+    public static let none = BackdropStyle(preset: .none)
+    public static let ocean = BackdropStyle(preset: .ocean)
+
+    public var isVisible: Bool { preset != .none }
+
+    public var gradientColors: (SRGBColor, SRGBColor) {
+        preset == .custom ? (customStart, customEnd) : preset.gradientColors
+    }
+}
+
+/// Fill behind a text annotation.
+public enum TextBackground: Equatable, Hashable, Codable, Sendable {
+    case none
+    /// Translucent dark or light pill picked to contrast with the text color.
+    case auto
+    case color(SRGBColor)
+}
+
+/// Bitmap payload of a pasted or dropped image layer. Compared by identity so undo snapshots stay cheap.
+public struct LayerImage: Equatable, Codable, Sendable {
+    public let id: UUID
+    public let cgImage: CGImage
+
+    public init(id: UUID = UUID(), cgImage: CGImage) {
+        self.id = id
+        self.cgImage = cgImage
+    }
+
+    public static func == (lhs: LayerImage, rhs: LayerImage) -> Bool { lhs.id == rhs.id }
+
+    private enum CodingKeys: String, CodingKey { case id, png }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        let data = try c.decode(Data.self, forKey: .png)
+        guard let raw = ImageEncoder.decodeImage(data), let image = ImageEncoder.convertToSRGB(raw) else {
+            throw DecodingError.dataCorruptedError(forKey: .png, in: c, debugDescription: "Unreadable image layer")
+        }
+        cgImage = image
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        guard let png = ImageEncoder.encodePNG(cgImage) else {
+            throw EncodingError.invalidValue(id, .init(codingPath: encoder.codingPath, debugDescription: "PNG encode failed"))
+        }
+        try c.encode(png, forKey: .png)
     }
 }
 
@@ -100,16 +219,21 @@ public enum ResizeHandle: Equatable, Hashable, Sendable {
 
 /// Non-destructive vector annotation stored in original capture `SnipPixel` coordinates (top-left origin, y-down).
 /// Pure value types (`Sendable`, zero `CGPath` references).
-public enum Annotation: Identifiable, Equatable, Sendable {
+public enum Annotation: Identifiable, Equatable, Codable, Sendable {
     case pen(id: UUID, points: [CGPoint], color: SRGBColor, lineWidthPx: CGFloat)
     case highlighter(id: UUID, points: [CGPoint], color: SRGBColor, lineWidthPx: CGFloat, blendMode: HighlighterBlendMode)
-    case shape(id: UUID, kind: ShapeKind, start: CGPoint, end: CGPoint, color: SRGBColor, lineWidthPx: CGFloat, filled: Bool)
-    case text(id: UUID, origin: CGPoint, text: String, color: SRGBColor, fontSizePx: CGFloat, hasBackdrop: Bool)
+    case shape(id: UUID, kind: ShapeKind, start: CGPoint, end: CGPoint, color: SRGBColor, lineWidthPx: CGFloat, fill: SRGBColor?)
+    case text(id: UUID, origin: CGPoint, text: String, color: SRGBColor, fontSizePx: CGFloat, background: TextBackground)
     case counter(id: UUID, center: CGPoint, number: Int, color: SRGBColor, radiusPx: CGFloat)
     case pixelate(id: UUID, rect: CGRect, blockSizePx: CGFloat)
+    case blur(id: UUID, rect: CGRect, radiusPx: CGFloat)
     case spotlight(id: UUID, rect: CGRect)
     case magnifier(id: UUID, center: CGPoint, radiusPx: CGFloat, zoom: CGFloat)
     case redact(id: UUID, rect: CGRect, color: SRGBColor)
+    /// Solid redaction of everything outside `rect`; several of these keep the union of their rects.
+    case redactOutside(id: UUID, rect: CGRect, color: SRGBColor)
+    /// Pasted or dropped picture, composited onto the capture underneath every other annotation.
+    case image(id: UUID, rect: CGRect, image: LayerImage)
 
     public var id: UUID {
         switch self {
@@ -119,21 +243,28 @@ public enum Annotation: Identifiable, Equatable, Sendable {
         case .text(let id, _, _, _, _, _): return id
         case .counter(let id, _, _, _, _): return id
         case .pixelate(let id, _, _): return id
+        case .blur(let id, _, _): return id
         case .spotlight(let id, _): return id
         case .magnifier(let id, _, _, _): return id
         case .redact(let id, _, _): return id
+        case .redactOutside(let id, _, _): return id
+        case .image(let id, _, _): return id
         }
     }
 
-    public var isRedaction: Bool {
-        if case .redact = self { return true }
-        return false
-    }
-
-    /// Protected privacy masks that must never be accidentally wiped by the ink eraser or "Erase all ink".
+    /// Privacy masks and image layers that must never be accidentally wiped by the ink eraser or "Erase all ink".
     public var isProtectedFromEraser: Bool {
         switch self {
-        case .redact, .pixelate: return true
+        case .redact, .redactOutside, .pixelate, .blur, .image: return true
+        default: return false
+        }
+    }
+
+    /// Annotations people use to hide what is underneath. A snip containing one is only ever stored flattened.
+    public var hidesContent: Bool {
+        switch self {
+        case .redact, .redactOutside, .pixelate, .blur: return true
+        case .shape(_, let kind, _, _, _, _, let fill): return fill != nil && (kind == .rectangle || kind == .ellipse)
         default: return false
         }
     }
@@ -142,11 +273,12 @@ public enum Annotation: Identifiable, Equatable, Sendable {
     /// so hit-testing always picks the topmost visible annotation first.
     public var renderLayerOrder: Int {
         switch self {
-        case .pixelate: return 0
+        case .image: return -1
+        case .pixelate, .blur: return 0
         case .highlighter: return 1
         case .spotlight: return 2
         case .pen, .shape, .text, .counter: return 3
-        case .redact: return 4
+        case .redact, .redactOutside: return 4
         case .magnifier: return 5
         }
     }
@@ -156,7 +288,8 @@ public enum Annotation: Identifiable, Equatable, Sendable {
         return false
     }
 
-    public var boundingBox: CGRect {
+    /// Bounds including stroke width and, for arrows, the arrowhead (whose size depends on the document scale).
+    public func bounds(scaleFactor: CGFloat) -> CGRect {
         switch self {
         case .pen(_, let points, _, let width), .highlighter(_, let points, _, let width, _):
             guard let first = points.first else { return .zero }
@@ -177,12 +310,20 @@ public enum Annotation: Identifiable, Equatable, Sendable {
                 width: abs(end.x - start.x),
                 height: abs(end.y - start.y)
             )
-            let pad = kind == .arrow ? max(12, width * 2.4) : max(6, width)
-            return base.insetBy(dx: -pad, dy: -pad)
+            let pad = max(6, width)
+            var padded = base.insetBy(dx: -pad, dy: -pad)
+            if kind == .arrow,
+               let head = StrokeGeometry.arrowHead(start: start, end: end, lineWidthPx: width, scaleFactor: scaleFactor)
+            {
+                for p in [head.left, head.right] {
+                    padded = padded.union(CGRect(x: p.x, y: p.y, width: 0, height: 0).insetBy(dx: -4, dy: -4))
+                }
+            }
+            return padded
 
-        case .text(_, let origin, let text, _, let fontSizePx, let hasBackdrop):
+        case .text(_, let origin, let text, _, let fontSizePx, let background):
             let size = TextLayoutHelper.measure(text: text, fontSizePx: fontSizePx)
-            let pad: CGFloat = hasBackdrop ? max(6, fontSizePx * 0.25) : 4
+            let pad: CGFloat = background != .none ? max(6, fontSizePx * 0.25) : 4
             return CGRect(
                 x: origin.x - pad,
                 y: origin.y - pad,
@@ -193,7 +334,8 @@ public enum Annotation: Identifiable, Equatable, Sendable {
         case .counter(_, let center, _, _, let radiusPx), .magnifier(_, let center, let radiusPx, _):
             return CGRect(x: center.x - radiusPx, y: center.y - radiusPx, width: radiusPx * 2, height: radiusPx * 2)
 
-        case .pixelate(_, let rect, _), .spotlight(_, let rect), .redact(_, let rect, _):
+        case .pixelate(_, let rect, _), .blur(_, let rect, _), .spotlight(_, let rect), .redact(_, let rect, _),
+             .redactOutside(_, let rect, _), .image(_, let rect, _):
             return rect.standardized
         }
     }
@@ -204,7 +346,7 @@ public enum Annotation: Identifiable, Equatable, Sendable {
             return .pen(id: id, points: pts.map { CGPoint(x: $0.x + delta.x, y: $0.y + delta.y) }, color: color, lineWidthPx: w)
         case .highlighter(let id, let pts, let color, let w, let blend):
             return .highlighter(id: id, points: pts.map { CGPoint(x: $0.x + delta.x, y: $0.y + delta.y) }, color: color, lineWidthPx: w, blendMode: blend)
-        case .shape(let id, let kind, let s, let e, let color, let w, let filled):
+        case .shape(let id, let kind, let s, let e, let color, let w, let fill):
             return .shape(
                 id: id,
                 kind: kind,
@@ -212,16 +354,16 @@ public enum Annotation: Identifiable, Equatable, Sendable {
                 end: CGPoint(x: e.x + delta.x, y: e.y + delta.y),
                 color: color,
                 lineWidthPx: w,
-                filled: filled
+                fill: fill
             )
-        case .text(let id, let origin, let text, let color, let fontSizePx, let hasBackdrop):
+        case .text(let id, let origin, let text, let color, let fontSizePx, let background):
             return .text(
                 id: id,
                 origin: CGPoint(x: origin.x + delta.x, y: origin.y + delta.y),
                 text: text,
                 color: color,
                 fontSizePx: fontSizePx,
-                hasBackdrop: hasBackdrop
+                background: background
             )
         case .counter(let id, let center, let number, let color, let radiusPx):
             return .counter(
@@ -233,6 +375,8 @@ public enum Annotation: Identifiable, Equatable, Sendable {
             )
         case .pixelate(let id, let rect, let blockSizePx):
             return .pixelate(id: id, rect: rect.offsetBy(dx: delta.x, dy: delta.y), blockSizePx: blockSizePx)
+        case .blur(let id, let rect, let radiusPx):
+            return .blur(id: id, rect: rect.offsetBy(dx: delta.x, dy: delta.y), radiusPx: radiusPx)
         case .spotlight(let id, let rect):
             return .spotlight(id: id, rect: rect.offsetBy(dx: delta.x, dy: delta.y))
         case .magnifier(let id, let center, let radiusPx, let zoom):
@@ -244,6 +388,10 @@ public enum Annotation: Identifiable, Equatable, Sendable {
             )
         case .redact(let id, let rect, let color):
             return .redact(id: id, rect: rect.offsetBy(dx: delta.x, dy: delta.y), color: color)
+        case .redactOutside(let id, let rect, let color):
+            return .redactOutside(id: id, rect: rect.offsetBy(dx: delta.x, dy: delta.y), color: color)
+        case .image(let id, let rect, let image):
+            return .image(id: id, rect: rect.offsetBy(dx: delta.x, dy: delta.y), image: image)
         }
     }
 
@@ -267,7 +415,8 @@ public enum Annotation: Identifiable, Equatable, Sendable {
                     (.bottomRight, CGPoint(x: r.maxX, y: r.maxY)),
                 ]
             }
-        case .pixelate(_, let rect, _), .spotlight(_, let rect), .redact(_, let rect, _):
+        case .pixelate(_, let rect, _), .blur(_, let rect, _), .spotlight(_, let rect), .redact(_, let rect, _),
+             .redactOutside(_, let rect, _), .image(_, let rect, _):
             let r = rect.standardized
             return [
                 (.topLeft, CGPoint(x: r.minX, y: r.minY)),
@@ -284,12 +433,12 @@ public enum Annotation: Identifiable, Equatable, Sendable {
 
     public func updatingHandle(_ handle: ResizeHandle, to point: CGPoint) -> Annotation {
         switch self {
-        case .shape(let id, let kind, let start, let end, let color, let width, let filled):
+        case .shape(let id, let kind, let start, let end, let color, let width, let fill):
             switch kind {
             case .arrow, .line:
                 let newStart = handle == .start ? point : start
                 let newEnd = handle == .end ? point : end
-                return .shape(id: id, kind: kind, start: newStart, end: newEnd, color: color, lineWidthPx: width, filled: filled)
+                return .shape(id: id, kind: kind, start: newStart, end: newEnd, color: color, lineWidthPx: width, fill: fill)
             case .rectangle, .ellipse:
                 let r = CGRect(
                     x: min(start.x, end.x),
@@ -305,11 +454,17 @@ public enum Annotation: Identifiable, Equatable, Sendable {
                     end: CGPoint(x: updated.maxX, y: updated.maxY),
                     color: color,
                     lineWidthPx: width,
-                    filled: filled
+                    fill: fill
                 )
             }
         case .pixelate(let id, let rect, let blockSizePx):
             return .pixelate(id: id, rect: Self.resizeRect(rect.standardized, handle: handle, to: point), blockSizePx: blockSizePx)
+        case .blur(let id, let rect, let radiusPx):
+            return .blur(id: id, rect: Self.resizeRect(rect.standardized, handle: handle, to: point), radiusPx: radiusPx)
+        case .redactOutside(let id, let rect, let color):
+            return .redactOutside(id: id, rect: Self.resizeRect(rect.standardized, handle: handle, to: point), color: color)
+        case .image(let id, let rect, let image):
+            return .image(id: id, rect: Self.resizeRectKeepingAspect(rect.standardized, handle: handle, to: point), image: image)
         case .spotlight(let id, let rect):
             return .spotlight(id: id, rect: Self.resizeRect(rect.standardized, handle: handle, to: point))
         case .magnifier(let id, let center, _, let zoom):
@@ -335,19 +490,34 @@ public enum Annotation: Identifiable, Equatable, Sendable {
         return CGRect(x: min(minX, maxX), y: min(minY, maxY), width: abs(maxX - minX), height: abs(maxY - minY))
     }
 
-    public func hitTest(point: CGPoint, tolerancePx: CGFloat) -> Bool {
-        intersectsSegment(from: point, to: point, radiusPx: tolerancePx)
+    /// Scales `r` from the corner opposite `handle` so pictures never distort.
+    private static func resizeRectKeepingAspect(_ r: CGRect, handle: ResizeHandle, to pt: CGPoint) -> CGRect {
+        guard r.width > 0, r.height > 0 else { return r }
+        let growsLeft = handle == .topLeft || handle == .bottomLeft
+        let growsUp = handle == .topLeft || handle == .topRight
+        let anchor = CGPoint(x: growsLeft ? r.maxX : r.minX, y: growsUp ? r.maxY : r.minY)
+        let reachX = growsLeft ? anchor.x - pt.x : pt.x - anchor.x
+        let reachY = growsUp ? anchor.y - pt.y : pt.y - anchor.y
+        let scale = max(reachX / r.width, reachY / r.height, 16 / min(r.width, r.height))
+        let w = r.width * scale
+        let h = r.height * scale
+        return CGRect(x: growsLeft ? anchor.x - w : anchor.x, y: growsUp ? anchor.y - h : anchor.y, width: w, height: h)
+    }
+
+    public func hitTest(point: CGPoint, tolerancePx: CGFloat, scaleFactor: CGFloat = 1) -> Bool {
+        intersectsSegment(from: point, to: point, radiusPx: tolerancePx, scaleFactor: scaleFactor)
     }
 
     /// Swept-segment hit test so fast eraser drags never skip over thin strokes.
-    public func intersectsSegment(from a: CGPoint, to b: CGPoint, radiusPx: CGFloat) -> Bool {
+    public func intersectsSegment(from a: CGPoint, to b: CGPoint, radiusPx: CGFloat, scaleFactor: CGFloat = 1) -> Bool {
         let segBounds = CGRect(
             x: min(a.x, b.x) - radiusPx,
             y: min(a.y, b.y) - radiusPx,
             width: abs(b.x - a.x) + radiusPx * 2,
             height: abs(b.y - a.y) + radiusPx * 2
         )
-        guard boundingBox.intersects(segBounds) else { return false }
+        let box = bounds(scaleFactor: scaleFactor)
+        guard box.insetBy(dx: -radiusPx, dy: -radiusPx).intersects(segBounds) else { return false }
 
         switch self {
         case .pen(_, let pts, _, let w), .highlighter(_, let pts, _, let w, _):
@@ -363,11 +533,19 @@ public enum Annotation: Identifiable, Equatable, Sendable {
             }
             return false
 
-        case .shape(_, let kind, let start, let end, _, let w, let filled):
+        case .shape(_, let kind, let start, let end, _, let w, let fill):
+            let filled = fill != nil
             let threshold = radiusPx + w * 0.5
             switch kind {
             case .arrow, .line:
-                return StrokeGeometry.distanceSegmentToSegment(a, b, start, end) <= threshold
+                if StrokeGeometry.distanceSegmentToSegment(a, b, start, end) <= threshold { return true }
+                // The arrowhead wings reach well beyond the shaft on short or thin arrows.
+                guard kind == .arrow,
+                      let head = StrokeGeometry.arrowHead(start: start, end: end, lineWidthPx: w, scaleFactor: scaleFactor)
+                else { return false }
+                return StrokeGeometry.distanceSegmentToSegment(a, b, head.tip, head.left) <= radiusPx
+                    || StrokeGeometry.distanceSegmentToSegment(a, b, head.tip, head.right) <= radiusPx
+                    || StrokeGeometry.distanceSegmentToSegment(a, b, head.left, head.right) <= radiusPx
             case .rectangle:
                 let r = CGRect(
                     x: min(start.x, end.x),
@@ -418,8 +596,13 @@ public enum Annotation: Identifiable, Equatable, Sendable {
         case .counter(_, let center, _, _, let circleRadius), .magnifier(_, let center, let circleRadius, _):
             return StrokeGeometry.distancePointToSegment(center, a, b) <= circleRadius + radiusPx
 
-        case .text, .pixelate, .spotlight, .redact:
-            return boundingBox.insetBy(dx: -radiusPx, dy: -radiusPx).intersects(segBounds)
+        case .redactOutside(_, let rect, _):
+            // Only the edge of the kept area is grabbable, so content inside it stays clickable.
+            let r = rect.standardized
+            return !r.insetBy(dx: radiusPx, dy: radiusPx).contains(a) || !r.insetBy(dx: radiusPx, dy: radiusPx).contains(b)
+
+        case .text, .pixelate, .blur, .spotlight, .redact, .image:
+            return box.insetBy(dx: -radiusPx, dy: -radiusPx).intersects(segBounds)
         }
     }
 }
@@ -484,6 +667,30 @@ public enum StrokeGeometry {
         let cap = max(24, 28 * max(1, scaleFactor))
         let desired = max(lineWidthPx * 3.6, min(cap, lengthPx * 0.35))
         return min(desired, lengthPx * 0.72)
+    }
+
+    public struct ArrowHead: Equatable, Sendable {
+        public let tip: CGPoint
+        public let left: CGPoint
+        public let right: CGPoint
+        public let shaftEnd: CGPoint
+    }
+
+    /// Arrowhead triangle shared by the renderer, the live preview and hit-testing.
+    public static func arrowHead(start: CGPoint, end: CGPoint, lineWidthPx: CGFloat, scaleFactor: CGFloat) -> ArrowHead? {
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        let length = hypot(dx, dy)
+        guard length > 0.5 else { return nil }
+        let angle = atan2(dy, dx)
+        let head = arrowHeadLength(lineWidthPx: lineWidthPx, lengthPx: length, scaleFactor: scaleFactor)
+        let spread: CGFloat = .pi / 6.5
+        return ArrowHead(
+            tip: end,
+            left: CGPoint(x: end.x - head * cos(angle - spread), y: end.y - head * sin(angle - spread)),
+            right: CGPoint(x: end.x - head * cos(angle + spread), y: end.y - head * sin(angle + spread)),
+            shaftEnd: CGPoint(x: end.x - cos(angle) * (head * 0.65), y: end.y - sin(angle) * (head * 0.65))
+        )
     }
 
     /// Ramer–Douglas–Peucker polyline simplification (epsilon ~0.5–1.0 px on commit).

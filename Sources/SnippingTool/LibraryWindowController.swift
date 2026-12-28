@@ -16,6 +16,8 @@ private struct LibraryContentView: View {
     let onOpen: (RecentSnipEntry) -> Void
     let onCopy: (RecentSnipEntry) -> Void
     let onPin: (RecentSnipEntry) -> Void
+    let onCopyPath: (RecentSnipEntry) -> Void
+    let onCollect: (RecentSnipEntry) -> Void
     let onReveal: (RecentSnipEntry) -> Void
     let onDelete: (RecentSnipEntry) -> Void
     let onOpenFolder: () -> Void
@@ -122,6 +124,8 @@ private struct LibraryContentView: View {
                                     Menu {
                                         Button("Open in Editor") { onOpen(entry) }
                                         Button("Copy PNG") { onCopy(entry) }
+                                        Button("Copy File Path") { onCopyPath(entry) }
+                                        Button("Add to Collection") { onCollect(entry) }
                                         Button("Pin to Screen") { onPin(entry) }
                                         Button("Reveal in Finder") { onReveal(entry) }
                                         Divider()
@@ -149,12 +153,14 @@ private struct LibraryContentView: View {
 /// Visual thumbnail gallery for recent auto-saved screenshots (Shottr Library replacement).
 final class LibraryWindowController: NSObject, NSWindowDelegate {
     private let autoSaveStore: AutoSaveStore
-    private let state = LibraryViewState()
-    private var window: NSWindow?
+    let state = LibraryViewState()
+    private(set) var window: NSWindow?
 
     var onOpenRecent: ((RecentSnipEntry) -> Void)?
     var onCopyRecent: ((RecentSnipEntry) -> Void)?
     var onPinRecent: ((RecentSnipEntry) -> Void)?
+    var onCopyPath: ((RecentSnipEntry) -> Void)?
+    var onCollect: ((RecentSnipEntry) -> Void)?
     var onOpenFolder: (() -> Void)?
     var onVisibilityChanged: ((Bool) -> Void)?
 
@@ -191,12 +197,17 @@ final class LibraryWindowController: NSObject, NSWindowDelegate {
             onPin: { [weak self] entry in
                 self?.onPinRecent?(entry)
             },
+            onCopyPath: { [weak self] entry in
+                self?.onCopyPath?(entry)
+            },
+            onCollect: { [weak self] entry in
+                self?.onCollect?(entry)
+            },
             onReveal: { entry in
                 NSWorkspace.shared.activateFileViewerSelecting([entry.fileURL])
             },
             onDelete: { [weak self] entry in
-                try? FileManager.default.trashItem(at: entry.fileURL, resultingItemURL: nil)
-                self?.autoSaveStore.reloadRecentsFromDisk()
+                self?.autoSaveStore.moveToTrash(entry.fileURL)
                 self?.loadThumbnails()
             },
             onOpenFolder: { [weak self] in
@@ -236,7 +247,9 @@ final class LibraryWindowController: NSObject, NSWindowDelegate {
 
     /// Invalidates and reloads a thumbnail when an auto-saved file is overwritten with edits/redactions.
     func invalidateThumbnail(for url: URL) {
-        state.thumbnails.removeValue(forKey: url)
+        for cached in Array(state.thumbnails.keys) where SavedSnipFiles.isSame(cached, url) {
+            state.thumbnails.removeValue(forKey: cached)
+        }
         if isVisible {
             loadThumbnails()
         }

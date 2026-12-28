@@ -3,6 +3,7 @@ import CoreText
 import Foundation
 import SnipCore
 import Testing
+import UniformTypeIdentifiers
 
 @Suite("SnipCore Coordinate Math")
 struct CoordinateTests {
@@ -148,6 +149,30 @@ struct ImageEncoderTests {
         #expect(cropped.width == 40)
         #expect(cropped.height == 30)
         #expect(cropped.colorSpace?.name == CGColorSpace.sRGB)
+    }
+
+    @Test("HEIC and AVIF exports decode at full size and shrink with quality")
+    func modernFormats() throws {
+        // Noise, because flat patterns compress to nothing at every quality.
+        var seed: UInt32 = 7
+        let noise = Data((0..<320 * 240 * 4).map { i -> UInt8 in
+            seed = seed &* 1_664_525 &+ 1_013_904_223
+            return i % 4 == 3 ? 255 : UInt8(seed >> 24)
+        })
+        let provider = try #require(CGDataProvider(data: noise as CFData))
+        let avif = try #require(UTType("public.avif"))
+        let img = try #require(CGImage(
+            width: 320, height: 240, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 320 * 4,
+            space: ImageEncoder.sRGBColorSpace, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        ))
+        for type in [UTType.heic, avif] {
+            let high = try #require(ImageEncoder.encodeModern(img, type: type, scaleFactor: 2, quality: 1))
+            let low = try #require(ImageEncoder.encodeModern(img, type: type, scaleFactor: 2, quality: 0.3))
+            let decoded = try #require(ImageEncoder.decodeImage(high))
+            #expect(decoded.width == 320 && decoded.height == 240)
+            #expect(low.count < high.count)
+        }
     }
 
     @Test("1x downscale halves Retina image dimensions")
@@ -388,7 +413,7 @@ struct RendererAndAnnotationTests {
             end: CGPoint(x: 50, y: 50),
             color: .red,
             lineWidthPx: 4,
-            filled: false
+            fill: nil
         )
         let resized = arrow.updatingHandle(.end, to: CGPoint(x: 120, y: 80))
         if case .shape(_, _, let s, let e, _, _, _) = resized {
@@ -760,5 +785,178 @@ struct RendererAndAnnotationTests {
         #expect(red.isProtectedFromEraser)
         #expect(pen.renderLayerOrder > spot.renderLayerOrder)
         #expect(red.renderLayerOrder > pen.renderLayerOrder)
+    }
+
+    @Test("Clicking an arrowhead wing selects the arrow; empty space beside the shaft does not")
+    func arrowheadWingHitTest() throws {
+        let arrow = Annotation.shape(id: UUID(), kind: .arrow, start: CGPoint(x: 20, y: 100), end: CGPoint(x: 320, y: 100), color: .red, lineWidthPx: 6, fill: nil)
+        let head = try #require(StrokeGeometry.arrowHead(start: CGPoint(x: 20, y: 100), end: CGPoint(x: 320, y: 100), lineWidthPx: 6, scaleFactor: 2))
+        #expect(abs(head.left.y - 100) > 20)
+        #expect(arrow.hitTest(point: head.left, tolerancePx: 4, scaleFactor: 2))
+        #expect(arrow.hitTest(point: head.right, tolerancePx: 4, scaleFactor: 2))
+        #expect(!arrow.hitTest(point: CGPoint(x: 100, y: head.left.y), tolerancePx: 4, scaleFactor: 2))
+    }
+
+    @Test("Redact-outside hides everything but the union of kept areas, with no leak through blur or pixelate")
+    func redactOutsideHidesEverythingElse() throws {
+        func render(_ secret: UInt8) throws -> CGImage {
+            let base = try makeProceduralImage(width: 120, height: 120) { x, y in
+                let kept = ((20..<50).contains(x) && (20..<50).contains(y)) || ((60..<90).contains(x) && (60..<90).contains(y))
+                return kept ? (90, 120, 150, 255) : (secret, secret, secret, 255)
+            }
+            return try #require(DocumentRenderer.renderContent(SnipDocument(
+                baseImage: base, scaleFactor: 1, captureMode: .rectangle,
+                annotations: [
+                    .redactOutside(id: UUID(), rect: CGRect(x: 20, y: 20, width: 30, height: 30), color: .black),
+                    .redactOutside(id: UUID(), rect: CGRect(x: 60, y: 60, width: 30, height: 30), color: .black),
+                    .blur(id: UUID(), rect: CGRect(x: 10, y: 10, width: 30, height: 30), radiusPx: 12),
+                    .pixelate(id: UUID(), rect: CGRect(x: 70, y: 70, width: 40, height: 40), blockSizePx: 12),
+                    .magnifier(id: UUID(), center: CGPoint(x: 50, y: 50), radiusPx: 26, zoom: 2),
+                ]
+            )))
+        }
+        let a = try render(0), b = try render(255)
+        #expect(ImageEncoder.compareImages(a, b, tolerance: 0).maxChannelDelta == 0)
+        #expect(try pixelRGB(in: a, x: 5, y: 5) == (0, 0, 0, 255))
+        #expect(try pixelRGB(in: a, x: 55, y: 110) == (0, 0, 0, 255))
+        #expect(try pixelRGB(in: a, x: 85, y: 65) == (90, 120, 150, 255))
+    }
+
+    @Test("Image layers sit under pixelate and the canvas can extend past the capture")
+    func imageLayersAndExtendedCanvas() throws {
+        let base = makeSolidImage(width: 100, height: 100, color: .white)
+        let pattern = try makeProceduralImage(width: 40, height: 40) { x, _ in x % 2 == 0 ? (0, 0, 0, 255) : (200, 200, 200, 255) }
+        var doc = SnipDocument(
+            baseImage: base, scaleFactor: 1, captureMode: .rectangle,
+            annotations: [
+                .pixelate(id: UUID(), rect: CGRect(x: 80, y: 30, width: 40, height: 20), blockSizePx: 10),
+                .image(id: UUID(), rect: CGRect(x: 80, y: 30, width: 40, height: 40), image: LayerImage(cgImage: pattern)),
+            ],
+            cropRect: SnipPixelRect(x: -10, y: 0, width: 140, height: 100)
+        )
+        let out = try #require(DocumentRenderer.renderContent(doc))
+        #expect(out.width == 140)
+        #expect(try pixelRGB(in: out, x: 2, y: 50) == (0, 0, 0, 0))
+        #expect(try pixelRGB(in: out, x: 12, y: 50) == (255, 255, 255, 255))
+        // Pixelated half averages the stripes, the other half keeps them; both reach past the original edge.
+        #expect(try pixelRGB(in: out, x: 125, y: 40) == (100, 100, 100, 255))
+        let left = try pixelRGB(in: out, x: 124, y: 60), right = try pixelRGB(in: out, x: 125, y: 60)
+        #expect(left != right)
+        doc.cropRect = nil
+        #expect(try #require(DocumentRenderer.renderContent(doc)).width == 100)
+    }
+
+    @Test("Editable snips round-trip, drop cropped-out pixels, and never exist once something is hidden")
+    func editableSnipRoundTripAndPrivacy() throws {
+        let base = try #require(ImageEncoder.makeTestPatternImage(width: 200, height: 160))
+        let layer = LayerImage(cgImage: makeSolidImage(width: 10, height: 10, color: .green))
+        var doc = SnipDocument(
+            baseImage: base, scaleFactor: 2, captureMode: .window,
+            annotations: [
+                .shape(id: UUID(), kind: .arrow, start: CGPoint(x: 70, y: 60), end: CGPoint(x: 150, y: 100), color: .red, lineWidthPx: 6, fill: nil),
+                .text(id: UUID(), origin: CGPoint(x: 80, y: 110), text: "Note", color: .blue, fontSizePx: 20, background: .color(.yellow)),
+                .image(id: UUID(), rect: CGRect(x: 140, y: 50, width: 20, height: 20), image: layer),
+                .counter(id: UUID(), center: CGPoint(x: 8, y: 8), number: 1, color: .red, radiusPx: 6),
+            ],
+            cropRect: SnipPixelRect(x: 50, y: 40, width: 120, height: 100),
+            backdrop: BackdropStyle(preset: .custom, customStart: .red, customEnd: .blue, padding: 0.5, cornerRadiusPt: 4, shadow: 0)
+        )
+        let flat = try #require(doc.renderedImage())
+        let png = try #require(ImageEncoder.encodePNG(flat, scaleFactor: 2))
+        let snip = try #require(EditableSnip(document: doc, flattenedPNG: png))
+        #expect(snip.flattenedSHA256 == EditableSnip.sha256(png))
+        let reopened = try #require(EditableSnip.decode(snip.encoded()).makeDocument())
+        #expect(reopened.baseImage.width == 120 && reopened.baseImage.height == 100)
+        #expect(reopened.annotations.count == 3)
+        #expect(ImageEncoder.compareImages(flat, try #require(reopened.renderedImage()), tolerance: 1).mismatchPixelCount == 0)
+
+        let kept = doc.annotations
+        let hiding: [Annotation] = [
+            .redact(id: UUID(), rect: CGRect(x: 60, y: 60, width: 9, height: 9), color: .black),
+            .redactOutside(id: UUID(), rect: CGRect(x: 60, y: 60, width: 9, height: 9), color: .black),
+            .pixelate(id: UUID(), rect: CGRect(x: 60, y: 60, width: 9, height: 9), blockSizePx: 12),
+            .blur(id: UUID(), rect: CGRect(x: 60, y: 60, width: 9, height: 9), radiusPx: 12),
+            .shape(id: UUID(), kind: .rectangle, start: .zero, end: CGPoint(x: 90, y: 90), color: .black, lineWidthPx: 2, fill: .black),
+        ]
+        for annotation in hiding {
+            doc.annotations = kept + [annotation]
+            #expect(EditableSnip(document: doc, flattenedPNG: png) == nil)
+        }
+    }
+
+    @Test("Content a crop cut out of pasted pictures, text and ink is gone from the editable copy")
+    func editableSnipDropsCroppedContent() throws {
+        let base = makeSolidImage(width: 400, height: 300, color: .white)
+        let secret = try makeProceduralImage(width: 200, height: 100) { x, y in x < 100 ? (10, 200, 30, 255) : (UInt8(x), UInt8(y * 2), 90, 255) }
+        func reopen(_ annotations: [Annotation], crop: SnipPixelRect?) throws -> (flat: CGImage, doc: SnipDocument?) {
+            let doc = SnipDocument(baseImage: base, scaleFactor: 1, captureMode: .rectangle, annotations: annotations, cropRect: crop)
+            let flat = try #require(doc.renderedImage())
+            let snip = EditableSnip(document: doc, flattenedPNG: try #require(ImageEncoder.encodePNG(flat)))
+            return (flat, try snip.map { try #require(EditableSnip.decode($0.encoded()).makeDocument()) })
+        }
+        let crop = SnipPixelRect(x: 0, y: 0, width: 200, height: 300)
+        let whole = Annotation.image(id: UUID(), rect: CGRect(x: 100, y: 100, width: 200, height: 100), image: LayerImage(cgImage: secret))
+        let scaled = Annotation.image(id: UUID(), rect: CGRect(x: 150.5, y: 20.25, width: 101, height: 50.5), image: LayerImage(cgImage: secret))
+        let arrow = Annotation.shape(id: UUID(), kind: .arrow, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 260, y: 90), color: .red, lineWidthPx: 5, fill: nil)
+
+        // The layers stay movable, look the same, and hold nothing from beyond the crop.
+        let (flat, reopened) = try reopen([whole, scaled, arrow], crop: crop)
+        var doc = try #require(reopened)
+        #expect(doc.annotations.count == 3)
+        #expect(ImageEncoder.compareImages(flat, try #require(doc.renderedImage()), tolerance: 1).mismatchPixelCount == 0)
+        guard case .image(_, let rect, let layer) = doc.annotations[0] else { Issue.record("Expected a layer"); return }
+        #expect(rect == CGRect(x: 100, y: 100, width: 100, height: 100))
+        #expect(layer.cgImage.width == 100)
+        doc.annotations[0] = doc.annotations[0].translated(by: CGPoint(x: -100, y: 0))
+        let moved = try #require(doc.renderedImage())
+        #expect(try pixelRGB(in: moved, x: 50, y: 150) == (10, 200, 30, 255))
+        #expect(try pixelRGB(in: moved, x: 150, y: 150) == (255, 255, 255, 255))
+
+        // Cut-off text is drawn into the picture; everything else stays editable unless it touches that text.
+        let label = Annotation.text(id: UUID(), origin: CGPoint(x: 140, y: 220), text: "Password hunter2", color: .black, fontSizePx: 24, background: .auto)
+        let inside = Annotation.text(id: UUID(), origin: CGPoint(x: 10, y: 150), text: "Fine", color: .black, fontSizePx: 24, background: .auto)
+        let cut = try reopen([arrow, label, inside], crop: crop)
+        let cutDoc = try #require(cut.doc)
+        #expect(cutDoc.annotations.map(\.id) == [arrow.id, inside.id])
+        #expect(ImageEncoder.compareImages(cut.flat, try #require(cutDoc.renderedImage()), tolerance: 1).mismatchPixelCount == 0)
+        #expect(try reopen([label, .highlighter(id: UUID(), points: [CGPoint(x: 100, y: 235), CGPoint(x: 190, y: 235)], color: .yellow, lineWidthPx: 20, blendMode: .multiplyOnLight)], crop: crop).doc == nil)
+        #expect(try reopen([label], crop: nil).doc?.annotations.count == 1)
+
+        // Ink past the crop goes, the visible part keeps its exact shape, even when the stroke leaves and returns.
+        let wave = (0...120).map { CGPoint(x: 100 + 180 * sin(Double($0) / 12), y: 20 + Double($0) * 2) }
+        let ink = try reopen([.pen(id: UUID(), points: wave, color: .blue, lineWidthPx: 6)], crop: crop)
+        let inkDoc = try #require(ink.doc)
+        #expect(ImageEncoder.compareImages(ink.flat, try #require(inkDoc.renderedImage()), tolerance: 1).mismatchPixelCount == 0)
+        let xs = inkDoc.annotations.flatMap { annotation -> [CGFloat] in
+            if case .pen(_, let points, _, _) = annotation { return points.map(\.x) }
+            return []
+        }
+        #expect(inkDoc.annotations.count > 1)
+        #expect(try #require(wave.map(\.x).max()) > 279)
+        #expect(try #require(xs.max()) < 250)
+    }
+
+    @Test("Crop geometry holds the aspect ratio inside bounds; rotate and flip are lossless")
+    func cropGeometryAndReorient() throws {
+        let bounds = CGRect(x: -50, y: -50, width: 300, height: 200)
+        let start = CGRect(x: 0, y: 0, width: 100, height: 100)
+        for handle in RectHandle.allCases {
+            let r = CropGeometry.resized(start, handle: handle, to: CGPoint(x: 900, y: 900), aspect: 16.0 / 9.0, within: bounds)
+            #expect(bounds.insetBy(dx: -0.01, dy: -0.01).contains(r))
+            #expect(r.height == 0 || abs(r.width / r.height - 16.0 / 9.0) < 0.001)
+        }
+        #expect(CropGeometry.resized(start, handle: .bottomRight, to: CGPoint(x: 140, y: 120), aspect: nil, within: bounds) == CGRect(x: 0, y: 0, width: 140, height: 120))
+        #expect(CropGeometry.fitted(CGRect(x: 0, y: 0, width: 200, height: 100), aspect: 1) == CGRect(x: 50, y: 0, width: 100, height: 100))
+
+        let img = try makeProceduralImage(width: 6, height: 4) { x, y in (UInt8(x * 40), UInt8(y * 60), 0, 255) }
+        let right = try #require(ImageTransforms.reorient(img, .rotateRight))
+        #expect(right.width == 4 && right.height == 6)
+        #expect(try pixelRGB(in: right, x: 3, y: 0) == pixelRGB(in: img, x: 0, y: 0))
+        let left = try #require(ImageTransforms.reorient(img, .rotateLeft))
+        #expect(try pixelRGB(in: left, x: 0, y: 5) == pixelRGB(in: img, x: 0, y: 0))
+        #expect(try pixelRGB(in: try #require(ImageTransforms.reorient(img, .flipHorizontal)), x: 5, y: 1) == pixelRGB(in: img, x: 0, y: 1))
+        #expect(try pixelRGB(in: try #require(ImageTransforms.reorient(img, .flipVertical)), x: 1, y: 3) == pixelRGB(in: img, x: 1, y: 0))
+        #expect(SRGBColor(hex: "#3366CC")?.hexString == "#3366CC")
+        #expect(SRGBColor(hex: "nope") == nil)
     }
 }

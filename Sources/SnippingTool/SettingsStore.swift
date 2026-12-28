@@ -121,8 +121,20 @@ final class SettingsStore {
             if let data = try? JSONEncoder().encode(hotkey) {
                 defaults.set(data, forKey: Keys.hotkey)
             }
-            onHotkeyChanged?(hotkey)
+            onHotkeysChanged?()
         }
+    }
+
+    /// Optional shortcuts for everything other than `.snip`, which lives in `hotkey`.
+    var extraHotkeys: [HotkeyAction: HotkeyCombo] {
+        didSet {
+            store(Dictionary(uniqueKeysWithValues: extraHotkeys.map { ($0.key.rawValue, $0.value) }), Keys.extraHotkeys)
+            onHotkeysChanged?()
+        }
+    }
+
+    var allHotkeys: [HotkeyAction: HotkeyCombo] {
+        extraHotkeys.merging([.snip: hotkey]) { _, snip in snip }
     }
 
     var lastCaptureMode: CaptureMode {
@@ -155,6 +167,47 @@ final class SettingsStore {
 
     var windowCaptureIsolatedDefault: Bool {
         didSet { defaults.set(windowCaptureIsolatedDefault, forKey: Keys.windowCaptureIsolatedDefault) }
+    }
+
+    var adjustBeforeCapture: Bool {
+        didSet { defaults.set(adjustBeforeCapture, forKey: Keys.adjustBeforeCapture) }
+    }
+
+    var includeCursor: Bool {
+        didSet { defaults.set(includeCursor, forKey: Keys.includeCursor) }
+    }
+
+    var overlayLoupe: Bool {
+        didSet { defaults.set(overlayLoupe, forKey: Keys.overlayLoupe) }
+    }
+
+    var overlayGuides: Bool {
+        didSet { defaults.set(overlayGuides, forKey: Keys.overlayGuides) }
+    }
+
+    var lastRegion: OverlayRegion? {
+        didSet { store(lastRegion, Keys.lastRegion) }
+    }
+
+    /// Shell command run on a snip's file; `{file}` stands for its quoted path.
+    var snipCommand: String {
+        didSet { defaults.set(snipCommand, forKey: Keys.snipCommand) }
+    }
+
+    var runCommandAutomatically: Bool {
+        didSet { defaults.set(runCommandAutomatically, forKey: Keys.runCommandAutomatically) }
+    }
+
+    var hasSnipCommand: Bool {
+        !snipCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var exportQuality: Double {
+        didSet { defaults.set(exportQuality, forKey: Keys.exportQuality) }
+    }
+
+    var lastBackdrop: BackdropStyle {
+        didSet { store(lastBackdrop, Keys.lastBackdrop) }
     }
 
     var escCopiesAndClosesEditor: Bool {
@@ -201,15 +254,38 @@ final class SettingsStore {
         didSet { defaults.set(lastShapeFilled, forKey: Keys.lastShapeFilled) }
     }
 
+    /// `nil` fills shapes with their outline color.
+    var lastShapeFillColor: SRGBColor? {
+        didSet { store(lastShapeFillColor, Keys.lastShapeFillColor) }
+    }
+
     var lastTextHasBackdrop: Bool {
         didSet { defaults.set(lastTextHasBackdrop, forKey: Keys.lastTextHasBackdrop) }
     }
 
-    var hotkeyRegistrationError: String?
+    /// `nil` picks a contrasting pill automatically.
+    var lastTextBackgroundColor: SRGBColor? {
+        didSet { store(lastTextBackgroundColor, Keys.lastTextBackgroundColor) }
+    }
+
+    /// Actions whose shortcut macOS refused to register.
+    var refusedHotkeys: Set<HotkeyAction> = []
     var launchAtLoginEnabled: Bool = false
     var launchAtLoginError: String?
 
-    var onHotkeyChanged: ((HotkeyCombo) -> Void)?
+    var onHotkeysChanged: (() -> Void)?
+
+    private func store<T: Encodable>(_ value: T?, _ key: String) {
+        if let value, let data = try? JSONEncoder().encode(value) {
+            defaults.set(data, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    private static func load<T: Decodable>(_ type: T.Type, _ key: String, from defaults: UserDefaults) -> T? {
+        defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(type, from: $0) }
+    }
 
     private enum Keys {
         static let hotkey = "settings.hotkey"
@@ -231,6 +307,18 @@ final class SettingsStore {
         static let lastTextFontSizePt = "settings.lastTextFontSizePt"
         static let lastShapeFilled = "settings.lastShapeFilled"
         static let lastTextHasBackdrop = "settings.lastTextHasBackdrop"
+        static let extraHotkeys = "settings.extraHotkeys"
+        static let adjustBeforeCapture = "settings.adjustBeforeCapture"
+        static let includeCursor = "settings.includeCursor"
+        static let overlayLoupe = "settings.overlayLoupe"
+        static let overlayGuides = "settings.overlayGuides"
+        static let lastRegion = "settings.lastRegion"
+        static let snipCommand = "settings.snipCommand"
+        static let runCommandAutomatically = "settings.runCommandAutomatically"
+        static let exportQuality = "settings.exportQuality"
+        static let lastBackdrop = "settings.lastBackdrop"
+        static let lastShapeFillColor = "settings.lastShapeFillColor"
+        static let lastTextBackgroundColor = "settings.lastTextBackgroundColor"
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -243,6 +331,23 @@ final class SettingsStore {
         } else {
             self.hotkey = .defaultSnip
         }
+
+        var extras: [HotkeyAction: HotkeyCombo] = [:]
+        for (raw, combo) in Self.load([String: HotkeyCombo].self, Keys.extraHotkeys, from: defaults) ?? [:] {
+            if let action = HotkeyAction(rawValue: raw), action != .snip { extras[action] = combo }
+        }
+        self.extraHotkeys = extras
+        self.adjustBeforeCapture = defaults.bool(forKey: Keys.adjustBeforeCapture)
+        self.includeCursor = defaults.bool(forKey: Keys.includeCursor)
+        self.overlayLoupe = defaults.bool(forKey: Keys.overlayLoupe)
+        self.overlayGuides = defaults.bool(forKey: Keys.overlayGuides)
+        self.lastRegion = Self.load(OverlayRegion.self, Keys.lastRegion, from: defaults)
+        self.snipCommand = defaults.string(forKey: Keys.snipCommand) ?? ""
+        self.runCommandAutomatically = defaults.bool(forKey: Keys.runCommandAutomatically)
+        self.exportQuality = defaults.object(forKey: Keys.exportQuality) as? Double ?? 0.9
+        self.lastBackdrop = Self.load(BackdropStyle.self, Keys.lastBackdrop, from: defaults) ?? .ocean
+        self.lastShapeFillColor = Self.load(SRGBColor.self, Keys.lastShapeFillColor, from: defaults)
+        self.lastTextBackgroundColor = Self.load(SRGBColor.self, Keys.lastTextBackgroundColor, from: defaults)
 
         if let raw = defaults.string(forKey: Keys.lastCaptureMode),
            let mode = CaptureMode(rawValue: raw)

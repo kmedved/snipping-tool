@@ -1,3 +1,4 @@
+import Accelerate
 import CoreGraphics
 import CoreText
 import Foundation
@@ -6,26 +7,66 @@ import Foundation
 /// clipboard export, Save As, Auto-Save, Drag-Out, Share, Pin, and OCR.
 /// Guarantees on-screen preview and exported bytes are bit-for-bit identical.
 public enum DocumentRenderer {
-    public static func backdropPaddingPx(forContentSize size: CGSize, scaleFactor: CGFloat) -> CGFloat {
+    public static func backdropPaddingPx(forContentSize size: CGSize, scaleFactor: CGFloat, style: BackdropStyle) -> CGFloat {
         let minDim = min(size.width, size.height)
-        return max(28 * scaleFactor, min(96 * scaleFactor, (minDim * 0.08).rounded()))
+        let automatic = max(28 * scaleFactor, min(96 * scaleFactor, (minDim * 0.08).rounded()))
+        return (automatic * max(0, style.padding)).rounded()
+    }
+
+    /// Every solid redaction rectangle, including the area around "redact everything except this" regions.
+    static func solidRedactions(in document: SnipDocument, canvas: CGRect) -> [(CGRect, SRGBColor)] {
+        var result: [(CGRect, SRGBColor)] = []
+        var keeps: [CGRect] = []
+        var outsideColor: SRGBColor?
+        for ann in document.annotations {
+            switch ann {
+            case .redact(_, let rect, let color):
+                result.append((rect.standardized.integral, color))
+            case .redactOutside(_, let rect, let color):
+                let r = rect.standardized
+                let minX = r.minX.rounded(.up), minY = r.minY.rounded(.up)
+                keeps.append(CGRect(
+                    x: minX, y: minY,
+                    width: max(0, r.maxX.rounded(.down) - minX), height: max(0, r.maxY.rounded(.down) - minY)
+                ))
+                outsideColor = outsideColor ?? color
+            default:
+                break
+            }
+        }
+        if let outsideColor {
+            result += complement(of: keeps, in: canvas).map { ($0, outsideColor) }
+        }
+        return result
+    }
+
+    /// Decomposes `bounds` minus the union of `keeps` into rectangles.
+    static func complement(of keeps: [CGRect], in bounds: CGRect) -> [CGRect] {
+        let ys = Set([bounds.minY, bounds.maxY] + keeps.flatMap { [$0.minY, $0.maxY] }.filter { $0 > bounds.minY && $0 < bounds.maxY }).sorted()
+        var out: [CGRect] = []
+        for (y0, y1) in zip(ys, ys.dropFirst()) {
+            var x = bounds.minX
+            let spans = keeps
+                .filter { $0.minY <= y0 && $0.maxY >= y1 && $0.width > 0 }
+                .map { (max(bounds.minX, $0.minX), min(bounds.maxX, $0.maxX)) }
+                .filter { $0.0 < $0.1 }
+                .sorted { $0.0 < $1.0 }
+            for (x0, x1) in spans {
+                if x0 > x { out.append(CGRect(x: x, y: y0, width: x0 - x, height: y1 - y0)) }
+                x = max(x, x1)
+            }
+            if x < bounds.maxX { out.append(CGRect(x: x, y: y0, width: bounds.maxX - x, height: y1 - y0)) }
+        }
+        return out
     }
 
     /// Renders the content image (annotations + redactions + crop) without backdrop framing.
     public static func renderContent(_ document: SnipDocument) -> CGImage? {
         let base = document.baseImage
-        let fullBounds = CGRect(x: 0, y: 0, width: base.width, height: base.height)
-        let cropRect: CGRect
-        if let crop = document.cropRect?.rect.integral {
-            let clamped = crop.intersection(fullBounds)
-            guard !clamped.isNull, clamped.width >= 1, clamped.height >= 1 else { return nil }
-            cropRect = clamped
-        } else {
-            cropRect = fullBounds
-        }
-
+        let cropRect = document.contentRect.integral
         let outW = Int(cropRect.width)
         let outH = Int(cropRect.height)
+        guard ImageEncoder.isSafeBitmapSize(width: outW, height: outH) else { return nil }
         let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
         guard let ctx = CGContext(
             data: nil,
@@ -58,29 +99,34 @@ public enum DocumentRenderer {
         ctx.scaleBy(x: 1, y: -1)
         ctx.translateBy(x: -cropRect.minX, y: -cropRect.minY)
 
-        // 2. Pixelate regions on a redaction-masked copy of base so blocks straddling a redaction
-        //    boundary NEVER leak averages of redacted pixels outside the black box.
-        let pixelates = document.annotations.compactMap { ann -> (CGRect, CGFloat)? in
-            if case .pixelate(_, let rect, let blockSizePx) = ann {
-                return (rect.standardized, blockSizePx)
+        // 2. Image layers become part of the picture, so pixelate, blur and redactions below all apply to them.
+        for ann in document.annotations {
+            if case .image(_, let rect, let layer) = ann {
+                drawUpright(layer.cgImage, in: rect.standardized, ctx: ctx)
             }
-            return nil
         }
-        let redactions = document.annotations.compactMap { ann -> (CGRect, SRGBColor)? in
-            if case .redact(_, let rect, let color) = ann {
-                return (rect.standardized.integral, color)
+
+        // 2b. Pixelate & blur on a redaction-masked snapshot so regions straddling a redaction boundary
+        //     NEVER leak averages of redacted pixels outside the black box.
+        let redactions = solidRedactions(in: document, canvas: cropRect)
+        let hasObscured = document.annotations.contains {
+            switch $0 {
+            case .pixelate, .blur: return true
+            default: return false
             }
-            return nil
         }
-        if !pixelates.isEmpty {
-            let pixelateSource: CGImage
-            if !redactions.isEmpty, let masked = makeRedactionMaskedBase(base, redactions: redactions) {
-                pixelateSource = masked
-            } else {
-                pixelateSource = base
-            }
-            for (rect, blockSizePx) in pixelates {
-                drawPixelated(rect: rect, blockSizePx: blockSizePx, from: pixelateSource, in: ctx)
+        if hasObscured, let snapshot = ctx.makeImage() {
+            let localRedactions = redactions.map { ($0.0.offsetBy(dx: -cropRect.minX, dy: -cropRect.minY), $0.1) }
+            let source = redactions.isEmpty ? snapshot : (makeRedactionMaskedBase(snapshot, redactions: localRedactions) ?? snapshot)
+            for ann in document.annotations {
+                switch ann {
+                case .pixelate(_, let rect, let blockSizePx):
+                    drawPixelated(rect: rect.standardized, blockSizePx: blockSizePx, from: source, canvasOrigin: cropRect.origin, in: ctx)
+                case .blur(_, let rect, let radiusPx):
+                    drawBlurred(rect: rect.standardized, radiusPx: radiusPx, from: source, canvasOrigin: cropRect.origin, in: ctx)
+                default:
+                    break
+                }
             }
         }
 
@@ -154,22 +200,22 @@ public enum DocumentRenderer {
             switch ann {
             case .pen(_, let pts, let color, let width):
                 drawStroke(pts, color: color, lineWidth: width, cap: .round, in: ctx)
-            case .shape(_, let kind, let start, let end, let color, let width, let filled):
+            case .shape(_, let kind, let start, let end, let color, let width, let fill):
                 drawShape(
                     kind: kind,
                     start: start,
                     end: end,
                     color: color,
                     lineWidth: width,
-                    filled: filled,
+                    fill: fill,
                     scaleFactor: document.scaleFactor,
                     in: ctx
                 )
-            case .text(_, let origin, let text, let color, let fontSizePx, let hasBackdrop):
-                drawText(text, at: origin, color: color, fontSizePx: fontSizePx, hasBackdrop: hasBackdrop, in: ctx)
+            case .text(_, let origin, let text, let color, let fontSizePx, let background):
+                drawText(text, at: origin, color: color, fontSizePx: fontSizePx, background: background, in: ctx)
             case .counter(_, let center, let number, let color, let radiusPx):
                 drawCounter(number: number, center: center, color: color, radiusPx: radiusPx, scaleFactor: document.scaleFactor, in: ctx)
-            case .highlighter, .pixelate, .spotlight, .magnifier, .redact:
+            case .highlighter, .pixelate, .blur, .spotlight, .magnifier, .redact, .redactOutside, .image:
                 break
             }
         }
@@ -223,12 +269,12 @@ public enum DocumentRenderer {
 
     public static func render(_ document: SnipDocument) -> CGImage? {
         guard let content = renderContent(document) else { return nil }
-        guard document.backdrop != .none else { return content }
+        guard document.backdrop.isVisible else { return content }
         return applyBackdrop(document.backdrop, to: content, scaleFactor: document.scaleFactor)
     }
 
     private struct BackdropCacheKey: Hashable {
-        let preset: BackdropPreset
+        let style: BackdropStyle
         let contentWidth: Int
         let contentHeight: Int
         let scaleKey: Int
@@ -265,7 +311,7 @@ public enum DocumentRenderer {
     }
 
     private static func makeBackdropBackground(
-        preset: BackdropPreset,
+        style: BackdropStyle,
         contentSize: CGSize,
         pad: CGFloat,
         outW: Int,
@@ -274,7 +320,7 @@ public enum DocumentRenderer {
         scaleFactor: CGFloat
     ) -> CGImage? {
         let key = BackdropCacheKey(
-            preset: preset,
+            style: style,
             contentWidth: Int(contentSize.width),
             contentHeight: Int(contentSize.height),
             scaleKey: Int((scaleFactor * 100).rounded())
@@ -296,7 +342,7 @@ public enum DocumentRenderer {
             return nil
         }
 
-        let (c1, c2) = preset.gradientColors
+        let (c1, c2) = style.gradientColors
         let colors = [c1.cgColor, c2.cgColor] as CFArray
         if let grad = CGGradient(colorsSpace: ImageEncoder.sRGBColorSpace, colors: colors, locations: [0.0, 1.0]) {
             ctx.drawLinearGradient(
@@ -312,7 +358,8 @@ public enum DocumentRenderer {
         let downscale: CGFloat = max(outW, outH) >= 1200 ? 0.25 : 0.5
         let sw = max(8, Int((CGFloat(outW) * downscale).rounded()))
         let sh = max(8, Int((CGFloat(outH) * downscale).rounded()))
-        if let shadowCtx = CGContext(
+        let shadowStrength = max(0, CGFloat(style.shadow))
+        if shadowStrength > 0, let shadowCtx = CGContext(
             data: nil,
             width: sw,
             height: sh,
@@ -327,9 +374,9 @@ public enum DocumentRenderer {
             let scaledCorner = cornerRadius * min(sx, sy)
             let scaledPath = CGPath(roundedRect: scaledCard, cornerWidth: scaledCorner, cornerHeight: scaledCorner, transform: nil)
             shadowCtx.setShadow(
-                offset: CGSize(width: 0, height: -10 * scaleFactor * sy),
-                blur: 28 * scaleFactor * min(sx, sy),
-                color: SRGBColor(r: 0, g: 0, b: 0, a: 0.38).cgColor
+                offset: CGSize(width: 0, height: -10 * scaleFactor * sy * shadowStrength),
+                blur: 28 * scaleFactor * min(sx, sy) * shadowStrength,
+                color: SRGBColor(r: 0, g: 0, b: 0, a: min(0.7, 0.38 * Double(shadowStrength.squareRoot()))).cgColor
             )
             shadowCtx.setFillColor(SRGBColor.black.cgColor)
             shadowCtx.addPath(scaledPath)
@@ -347,13 +394,13 @@ public enum DocumentRenderer {
         return frame
     }
 
-    private static func applyBackdrop(_ preset: BackdropPreset, to content: CGImage, scaleFactor: CGFloat) -> CGImage? {
+    private static func applyBackdrop(_ style: BackdropStyle, to content: CGImage, scaleFactor: CGFloat) -> CGImage? {
         let contentSize = CGSize(width: content.width, height: content.height)
-        let pad = backdropPaddingPx(forContentSize: contentSize, scaleFactor: scaleFactor)
+        let pad = backdropPaddingPx(forContentSize: contentSize, scaleFactor: scaleFactor, style: style)
         let outW = Int((contentSize.width + pad * 2).rounded())
         let outH = Int((contentSize.height + pad * 2).rounded())
         let cardRect = CGRect(x: pad, y: pad, width: contentSize.width, height: contentSize.height)
-        let cornerRadius = min(14 * scaleFactor, min(contentSize.width, contentSize.height) * 0.12)
+        let cornerRadius = min(CGFloat(max(0, style.cornerRadiusPt)) * scaleFactor, min(contentSize.width, contentSize.height) * 0.25)
         let roundedPath = CGPath(roundedRect: cardRect, cornerWidth: cornerRadius, cornerHeight: cornerRadius, transform: nil)
 
         let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
@@ -370,7 +417,7 @@ public enum DocumentRenderer {
         }
 
         if let bg = makeBackdropBackground(
-            preset: preset,
+            style: style,
             contentSize: contentSize,
             pad: pad,
             outW: outW,
@@ -430,11 +477,74 @@ public enum DocumentRenderer {
         return ctx.makeImage()
     }
 
-    private static func drawPixelated(rect: CGRect, blockSizePx: CGFloat, from base: CGImage, in ctx: CGContext) {
-        let full = CGRect(x: 0, y: 0, width: base.width, height: base.height)
-        let clamped = rect.integral.intersection(full)
+    /// The part of an image layer inside `visible` (whole pixels), exactly as the document renders it.
+    static func renderVisiblePart(of image: CGImage, in rect: CGRect, visible: CGRect) -> CGImage? {
+        guard let ctx = CGContext(
+            data: nil,
+            width: Int(visible.width),
+            height: Int(visible.height),
+            bitsPerComponent: 8,
+            bytesPerRow: Int(visible.width) * 4,
+            space: ImageEncoder.sRGBColorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.translateBy(x: 0, y: visible.height)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.translateBy(x: -visible.minX, y: -visible.minY)
+        drawUpright(image, in: rect, ctx: ctx)
+        return ctx.makeImage()
+    }
+
+    /// Draws `image` upright into `rect` of the flipped (top-left origin) document context.
+    private static func drawUpright(_ image: CGImage, in rect: CGRect, ctx: CGContext, blendMode: CGBlendMode = .normal) {
+        ctx.saveGState()
+        ctx.setBlendMode(blendMode)
+        ctx.interpolationQuality = CGFloat(image.width) == rect.width && CGFloat(image.height) == rect.height ? .none : .high
+        ctx.translateBy(x: rect.minX, y: rect.maxY)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.draw(image, in: CGRect(origin: .zero, size: rect.size))
+        ctx.restoreGState()
+    }
+
+    /// Triple box blur (a close Gaussian approximation) limited to pixels inside `rect`.
+    private static func drawBlurred(rect: CGRect, radiusPx: CGFloat, from source: CGImage, canvasOrigin: CGPoint, in ctx: CGContext) {
+        let local = rect.integral.offsetBy(dx: -canvasOrigin.x, dy: -canvasOrigin.y)
+            .intersection(CGRect(x: 0, y: 0, width: source.width, height: source.height))
+        guard !local.isNull, local.width >= 2, local.height >= 2,
+              let sub = source.cropping(to: local),
+              var bytes = ImageEncoder.rgba8Bytes(for: sub)
+        else { return }
+        let w = Int(local.width)
+        let h = Int(local.height)
+        let kernel = UInt32(max(3, Int((radiusPx * 2).rounded()))) | 1
+        var scratch = [UInt8](repeating: 0, count: bytes.count)
+        bytes.withUnsafeMutableBytes { a in
+            scratch.withUnsafeMutableBytes { b in
+                var src = vImage_Buffer(data: a.baseAddress, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 4)
+                var dst = vImage_Buffer(data: b.baseAddress, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 4)
+                for _ in 0..<3 {
+                    vImageBoxConvolve_ARGB8888(&src, &dst, nil, 0, 0, kernel, kernel, nil, vImage_Flags(kvImageEdgeExtend))
+                    swap(&src, &dst)
+                }
+            }
+        }
+        // Three passes end with the result in `scratch`.
+        guard let provider = CGDataProvider(data: Data(scratch) as CFData),
+              let blurred = CGImage(
+                  width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
+                  space: ImageEncoder.sRGBColorSpace,
+                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                  provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+              )
+        else { return }
+        drawUpright(blurred, in: local.offsetBy(dx: canvasOrigin.x, dy: canvasOrigin.y), ctx: ctx, blendMode: .copy)
+    }
+
+    private static func drawPixelated(rect: CGRect, blockSizePx: CGFloat, from source: CGImage, canvasOrigin: CGPoint, in ctx: CGContext) {
+        let region = rect.integral.offsetBy(dx: -canvasOrigin.x, dy: -canvasOrigin.y)
+        let clamped = region.intersection(CGRect(x: 0, y: 0, width: source.width, height: source.height))
         guard !clamped.isNull, clamped.width >= 2, clamped.height >= 2 else { return }
-        guard let sub = base.cropping(to: clamped),
+        guard let sub = source.cropping(to: clamped),
               let bytes = ImageEncoder.rgba8Bytes(for: sub)
         else { return }
 
@@ -442,16 +552,19 @@ public enum DocumentRenderer {
         let h = Int(clamped.height)
         // Enforce a meaningful privacy floor proportional to small/large regions while respecting slider choice.
         let block = max(6, Int(blockSizePx.rounded()))
+        // Keep the block grid anchored to the region itself so cropping never shifts the pattern.
+        let phaseX = Int(clamped.minX - region.minX) % block
+        let phaseY = Int(clamped.minY - region.minY) % block
 
         ctx.saveGState()
         // Use `.copy` so translucent blocks completely overwrite original pixels rather than blending over detail.
         ctx.setBlendMode(.copy)
         var y = 0
         while y < h {
-            let bh = min(block, h - y)
+            let bh = min(block - (y == 0 ? phaseY : 0), h - y)
             var x = 0
             while x < w {
-                let bw = min(block, w - x)
+                let bw = min(block - (x == 0 ? phaseX : 0), w - x)
                 var sumR = 0, sumG = 0, sumB = 0, sumA = 0
                 let count = bw * bh
                 for by in y..<(y + bh) {
@@ -478,10 +591,15 @@ public enum DocumentRenderer {
                     avg = SRGBColor(r: 0, g: 0, b: 0, a: 0)
                 }
                 ctx.setFillColor(avg.cgColor)
-                ctx.fill(CGRect(x: clamped.minX + CGFloat(x), y: clamped.minY + CGFloat(y), width: CGFloat(bw), height: CGFloat(bh)))
-                x += block
+                ctx.fill(CGRect(
+                    x: canvasOrigin.x + clamped.minX + CGFloat(x),
+                    y: canvasOrigin.y + clamped.minY + CGFloat(y),
+                    width: CGFloat(bw),
+                    height: CGFloat(bh)
+                ))
+                x += bw
             }
-            y += block
+            y += bh
         }
         ctx.restoreGState()
     }
@@ -630,7 +748,7 @@ public enum DocumentRenderer {
         end: CGPoint,
         color: SRGBColor,
         lineWidth: CGFloat,
-        filled: Bool,
+        fill: SRGBColor?,
         scaleFactor: CGFloat,
         in ctx: CGContext
     ) {
@@ -648,41 +766,18 @@ public enum DocumentRenderer {
             ctx.strokePath()
 
         case .arrow:
-            let dx = end.x - start.x
-            let dy = end.y - start.y
-            let length = hypot(dx, dy)
-            guard length > 0.5 else {
+            guard let head = StrokeGeometry.arrowHead(start: start, end: end, lineWidthPx: lineWidth, scaleFactor: scaleFactor) else {
                 ctx.restoreGState()
                 return
             }
-            let angle = atan2(dy, dx)
-            let headLength = StrokeGeometry.arrowHeadLength(
-                lineWidthPx: lineWidth,
-                lengthPx: length,
-                scaleFactor: scaleFactor
-            )
-            let headAngle: CGFloat = .pi / 6.5
-
-            let shaftEnd = CGPoint(
-                x: end.x - cos(angle) * (headLength * 0.65),
-                y: end.y - sin(angle) * (headLength * 0.65)
-            )
             ctx.move(to: start)
-            ctx.addLine(to: shaftEnd)
+            ctx.addLine(to: head.shaftEnd)
             ctx.strokePath()
 
-            let p1 = CGPoint(
-                x: end.x - headLength * cos(angle - headAngle),
-                y: end.y - headLength * sin(angle - headAngle)
-            )
-            let p2 = CGPoint(
-                x: end.x - headLength * cos(angle + headAngle),
-                y: end.y - headLength * sin(angle + headAngle)
-            )
             ctx.beginPath()
-            ctx.move(to: end)
-            ctx.addLine(to: p1)
-            ctx.addLine(to: p2)
+            ctx.move(to: head.tip)
+            ctx.addLine(to: head.left)
+            ctx.addLine(to: head.right)
             ctx.closePath()
             ctx.fillPath()
 
@@ -693,9 +788,11 @@ public enum DocumentRenderer {
                 width: abs(end.x - start.x),
                 height: abs(end.y - start.y)
             )
-            if filled {
+            if let fill {
+                ctx.setFillColor(fill.cgColor)
                 ctx.fill(rect)
-            } else {
+            }
+            if fill != color {
                 ctx.stroke(rect)
             }
 
@@ -706,9 +803,11 @@ public enum DocumentRenderer {
                 width: abs(end.x - start.x),
                 height: abs(end.y - start.y)
             )
-            if filled {
+            if let fill {
+                ctx.setFillColor(fill.cgColor)
                 ctx.fillEllipse(in: rect)
-            } else {
+            }
+            if fill != color {
                 ctx.strokeEllipse(in: rect)
             }
         }
@@ -720,7 +819,7 @@ public enum DocumentRenderer {
         at origin: CGPoint,
         color: SRGBColor,
         fontSizePx: CGFloat,
-        hasBackdrop: Bool,
+        background: TextBackground,
         in ctx: CGContext
     ) {
         guard !text.isEmpty else { return }
@@ -731,7 +830,7 @@ public enum DocumentRenderer {
         let lineHeight = ceil(ascent + descent + leading)
         let lines = text.components(separatedBy: "\n")
 
-        if hasBackdrop {
+        if background != .none {
             let measured = TextLayoutHelper.measure(text: text, fontSizePx: fontSizePx)
             let pad = max(6, fontSizePx * 0.25)
             let bgRect = CGRect(
@@ -740,10 +839,14 @@ public enum DocumentRenderer {
                 width: measured.width + pad * 2,
                 height: measured.height + pad * 2
             )
-            let luma = 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b
-            let bgColor = luma > 0.55
-                ? SRGBColor(r: 0.08, g: 0.08, b: 0.10, a: 0.82)
-                : SRGBColor(r: 1.0, g: 1.0, b: 1.0, a: 0.88)
+            let bgColor: SRGBColor
+            if case .color(let custom) = background {
+                bgColor = custom
+            } else {
+                bgColor = color.luma > 0.55
+                    ? SRGBColor(r: 0.08, g: 0.08, b: 0.10, a: 0.82)
+                    : SRGBColor(r: 1.0, g: 1.0, b: 1.0, a: 0.88)
+            }
             ctx.saveGState()
             ctx.setFillColor(bgColor.cgColor)
             let path = CGPath(roundedRect: bgRect, cornerWidth: pad * 0.85, cornerHeight: pad * 0.85, transform: nil)

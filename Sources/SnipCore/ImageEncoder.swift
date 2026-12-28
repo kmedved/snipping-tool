@@ -161,6 +161,24 @@ public enum ImageEncoder {
         return data as Data
     }
 
+    /// Encodes HEIC or AVIF (both keep transparency) with DPI metadata.
+    public static func encodeModern(_ image: CGImage, type: UTType, scaleFactor: CGFloat = 1.0, quality: Double) -> Data? {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, type.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        let dpi = Double(72.0 * max(1.0, scaleFactor))
+        let props: [CFString: Any] = [
+            // ImageIO fails outright on AVIF at exactly 1.0 (seen on macOS 27.3).
+            kCGImageDestinationLossyCompressionQuality: min(quality, 0.99),
+            kCGImagePropertyDPIWidth: dpi,
+            kCGImagePropertyDPIHeight: dpi,
+        ]
+        CGImageDestinationAddImage(dest, image, props as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
+    }
+
     /// Encodes a CGImage as TIFF with DPI metadata (used for explicit Save As TIFF).
     public static func encodeTIFF(_ image: CGImage, scaleFactor: CGFloat = 1.0) -> Data? {
         let data = NSMutableData()
