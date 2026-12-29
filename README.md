@@ -56,13 +56,29 @@ swift test
 
 ## Deploying to Other Macs
 
+macOS ties **Screen Recording** permission to the certificate the app was signed with, and each Mac that builds the app signs it with its own certificate. So the right option depends on what the other Mac already has:
+
+| The other Mac | Use | Screen Recording |
+|---|---|---|
+| Doesn't have Snipping Tool yet | Either option | Approve it once on that Mac |
+| Has a copy signed with the same certificate as this Mac's | Option 1 | Kept |
+| Has a copy it built itself | Option 2 | Kept |
+
+To see which case applies, run this on both Macs and compare the `certificate leaf` values:
+
+```bash
+codesign -dr - "/Applications/Snipping Tool.app"
+```
+
+If they match, use Option 1. If they differ, don't use `deploy.sh`: macOS wouldn't recognize the copied app as the one you approved, and you'd have to approve Screen Recording there again. Update from the Mac that built the other Mac's copy instead, which is usually that Mac itself (Option 2).
+
 ### Option 1 — Push the signed `.app` over SSH (fastest, ~3 seconds)
 From the Mac where you built `/Applications/Snipping Tool.app`, push directly to any other Apple Silicon Mac (macOS 26+) reachable via SSH:
 
 ```bash
 # Deploy the already-built app to one or more Macs
 ./scripts/deploy.sh mac-mini
-./scripts/deploy.sh mac-mini mac-studio
+./scripts/deploy.sh mac-mini user@other-mac.local
 
 # Rebuild locally first, then deploy
 ./scripts/deploy.sh --build mac-mini
@@ -71,7 +87,7 @@ From the Mac where you built `/Applications/Snipping Tool.app`, push directly to
 ./scripts/deploy.sh --no-launch user@other-mac.local
 ```
 
-`deploy.sh` quits any running instance on the target Mac, streams `/Applications/Snipping Tool.app` without quarantine flags, verifies `codesign --verify --strict`, atomically swaps it into `/Applications`, and relaunches it. Because it preserves this Mac's pinned signing certificate, you only grant **Screen Recording** once on each target Mac and future deploys keep that permission automatically.
+`deploy.sh` quits any running instance on the target Mac, streams `/Applications/Snipping Tool.app` without quarantine flags, verifies `codesign --verify --strict`, atomically swaps it into `/Applications`, and relaunches it. The copy keeps this Mac's signing certificate, so the target Mac keeps its **Screen Recording** permission only if the app already there was signed with that same certificate. `deploy.sh` doesn't check this, so compare the certificates first.
 
 ### Option 2 — Clone & build on another Mac
 On any Apple Silicon Mac (macOS 26+) with Xcode Command Line Tools (`xcode-select --install`):
@@ -82,4 +98,4 @@ cd snipping-tool
 ./scripts/build-app.sh --release --launch
 ```
 
-`build-app.sh` automatically generates a local signing certificate on that Mac, compiles the release binary, installs `/Applications/Snipping Tool.app`, and launches it.
+`build-app.sh` generates a local signing certificate the first time it runs on a Mac, compiles the release binary, installs `/Applications/Snipping Tool.app`, and launches it. The certificate is stored outside the clone and reused, so later builds on that Mac keep its **Screen Recording** permission. To update, run `git pull` in the clone and build again.
